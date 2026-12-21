@@ -1,0 +1,244 @@
+"""Typer CLI entry point for AI Vacation Planner (Milestone 1)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from vacation_planner.agents.intent_agent import IntentParserAgent
+from vacation_planner.agents.poi_eval_agent import POIEvaluatorAgent
+from vacation_planner.config import load_settings
+from vacation_planner.engines.corridors import CorridorGenerator
+from vacation_planner.engines.feasibility import FeasibilitySolver
+from vacation_planner.engines.reward import RewardEngine
+from vacation_planner.exporters.phase1_report import export_phase1_artifacts
+from vacation_planner.llm.router import OpenRouterGateway
+from vacation_planner.models.intent import TripIntent
+from vacation_planner.models.path import CorridorDiscoveryOutput
+from vacation_planner.models.poi import EvaluatedPOI
+from vacation_planner.storage.sqlite_store import SQLiteStore
+from vacation_planner.storage.workspace import TripWorkspace
+from vacation_planner.tools.geocoding import NominatimGeocoder
+from vacation_planner.tools.nps import NPSClient
+from vacation_planner.tools.osm import OSMDiscoveryClient
+from vacation_planner.tools.routing import GeoapifyProvider, OSRMProvider, RoutingProvider
+from vacation_planner.tools.weather import OpenMeteoClient
+
+app = typer.Typer(
+    name="vplan",
+    help="AI Vacation Planner — Hybrid neuro-symbolic road-trip planner.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _build_routing(settings, store: SQLiteStore) -> RoutingProvider:
+    if settings.geoapify_api_key:
+        return GeoapifyProvider(store=store, api_key=settings.geoapify_api_key)
+    return OSRMProvider(store=store, base_url=settings.osrm_base_url)
+
+
+@app.command()
+def init(
+    trip_id: str = typer.Option(..., "--trip-id", help="Short identifier for this trip (e.g., mytrip)."),
+    intent: Path = typer.Option(..., "--intent", exists=True, readable=True, help="Path to your trip intent file."),
+) -> None:
+    """Initialize a trip workspace from a raw intent text/markdown file."""
+    settings = load_settings()
+    ws = TripWorkspace(settings.trips_dir, trip_id)
+    raw_text = intent.read_text(encoding="utf-8")
+    target = ws.write_text(TripWorkspace.STAGE_RAW_INTENT, raw_text)
+    console.print(f"[green]Initialized trip workspace:[/green] {ws.trip_dir}")
+    console.print(f"Saved raw intent to: {target}")
+
+
+@app.command("run-phase1")
+def run_phase1(
+    trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
+    skip_osm: bool = typer.Option(False, "--skip-osm", help="Skip live OSM Overpass queries (use NPS + curated POIs only)."),
+    force_reparse: bool = typer.Option(False, "--force-reparse", help="Re-run Step 1 even if 01_intent.json exists."),
+) -> None:
+    """Run Phase 1 end-to-end (Steps 1-5) and export Folium map + Markdown summary."""
+    settings = load_settings()
+    ws = TripWorkspace(settings.trips_dir, trip_id)
+    if not ws.exists(TripWorkspace.STAGE_RAW_INTENT):
+        console.print(
+            f"[red]Trip '{trip_id}' not initialized.[/red] Run: "
+            f"uv run vplan init --trip-id {trip_id} --intent <your_intent.md>"
+        )
+        raise typer.Exit(code=1)
+
+    store = SQLiteStore(settings.cache_db_path)
+    try:
+        gateway = OpenRouterGateway(
+            settings=settings.llm,
+            store=store,
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+        )
+        geocoder = NominatimGeocoder(store=store)
+        nps_client = NPSClient(store=store, api_key=settings.nps_api_key)
+        osm_client = OSMDiscoveryClient(store=store)
+        weather_client = OpenMeteoClient(store=store, years=settings.phase1.weather_years)
+        routing = _build_routing(settings, store)
+
+        # Step 1: Hybrid Intent Parsing
+        if ws.exists(TripWorkspace.STAGE_INTENT) and not force_reparse:
+            console.print("[cyan]Step 1:[/cyan] Loading existing 01_intent.json ...")
+            trip_intent = ws.load_model(TripWorkspace.STAGE_INTENT, TripIntent)
+        else:
+            console.print("[cyan]Step 1:[/cyan] Parsing raw intent via OpenRouter ...")
+            raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
+            trip_intent = IntentParserAgent(gateway, geocoder, nps_client).parse(trip_id, raw_text)
+            ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
+
+        # Step 2: Corridor Generation + POI Discovery + Historical Weather
+        console.print(
+            f"[cyan]Step 2:[/cyan] Generating up to {settings.phase1.max_candidate_paths} candidate loops "
+            f"(<= {int(settings.phase1.max_poi_overlap * 100)}% POI overlap) & fetching historical weather ..."
+        )
+        discovery = CorridorGenerator(
+            routing=routing,
+            nps_client=nps_client,
+            osm_client=osm_client,
+            weather_client=weather_client,
+            settings=settings.phase1,
+        ).generate(trip_intent, query_osm=not skip_osm)
+        ws.save_model(TripWorkspace.STAGE_CORRIDORS, discovery)
+        console.print(
+            f"  Found {len(discovery.corridors)} candidate loops and {len(discovery.pois)} unique POIs."
+        )
+
+        # Step 3: Batched POI Evaluation
+        console.print("[cyan]Step 3:[/cyan] Evaluating POIs in batches via OpenRouter ...")
+        existing_evals = (
+            ws.load_list(TripWorkspace.STAGE_EVALUATED_POIS, EvaluatedPOI)
+            if ws.exists(TripWorkspace.STAGE_EVALUATED_POIS)
+            else None
+        )
+        evaluated_pois = POIEvaluatorAgent(
+            gateway=gateway, batch_size=settings.phase1.poi_eval_batch_size
+        ).evaluate_all(discovery.pois, trip_intent, existing_evaluated=existing_evals)
+        ws.save_list(TripWorkspace.STAGE_EVALUATED_POIS, evaluated_pois)
+
+        # Step 4 & 5: Reward Scoring + Feasibility Day-Packing + Top-K Pruning
+        k_keep = top_k if top_k is not None else settings.phase1.top_k_paths
+        _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep)
+    finally:
+        store.close()
+
+
+@app.command()
+def rescore(
+    trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
+) -> None:
+    """HITL Loop 1: Re-run Steps 4-5 offline after editing 01_intent.json or 03_evaluated_pois.json."""
+    settings = load_settings()
+    ws = TripWorkspace(settings.trips_dir, trip_id)
+    trip_intent = ws.load_model(TripWorkspace.STAGE_INTENT, TripIntent)
+    discovery = ws.load_model(TripWorkspace.STAGE_CORRIDORS, CorridorDiscoveryOutput)
+    evaluated_pois = ws.load_list(TripWorkspace.STAGE_EVALUATED_POIS, EvaluatedPOI)
+    k_keep = top_k if top_k is not None else settings.phase1.top_k_paths
+    _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep)
+
+
+def _run_steps_4_and_5(
+    ws: TripWorkspace,
+    trip_intent: TripIntent,
+    discovery: CorridorDiscoveryOutput,
+    evaluated_pois: list[EvaluatedPOI],
+    top_k: int,
+) -> None:
+    console.print("[cyan]Step 4:[/cyan] Computing path rewards across weather sub-windows ...")
+    reward_engine = RewardEngine()
+    scored = reward_engine.score_all(discovery.corridors, evaluated_pois, trip_intent)
+    ws.save_list(TripWorkspace.STAGE_SCORED_PATHS, scored)
+
+    console.print(f"[cyan]Step 5:[/cyan] Packing days & selecting top {top_k} feasible paths ...")
+    feasible = FeasibilitySolver(reward_engine).solve_all(
+        corridors=discovery.corridors,
+        scored_paths=scored,
+        evaluated_pois=evaluated_pois,
+        intent=trip_intent,
+        top_k=top_k,
+    )
+    ws.save_list(TripWorkspace.STAGE_FEASIBLE_PATHS, feasible)
+
+    map_path, md_path = export_phase1_artifacts(
+        intent=trip_intent,
+        feasible_paths=feasible,
+        evaluated_pois=evaluated_pois,
+        exports_dir=ws.exports_dir,
+    )
+
+    table = Table(title=f"Phase 1 Proposals — {trip_intent.trip_id}")
+    table.add_column("Rank", justify="center")
+    table.add_column("Phase 2", justify="center")
+    table.add_column("Path")
+    table.add_column("Days", justify="right")
+    table.add_column("Drive (h)", justify="right")
+    table.add_column("Visit (h)", justify="right")
+    table.add_column("Best Window", justify="center")
+    table.add_column("Reward", justify="right")
+
+    for fp in feasible:
+        table.add_row(
+            f"#{fp.rank}" if fp.rank else "X",
+            "[green]YES[/green]" if fp.selected_for_phase2 else "No",
+            fp.name,
+            str(fp.total_days),
+            f"{fp.total_drive_hours:.1f}",
+            f"{fp.total_visit_hours:.1f}",
+            fp.best_weather_window,
+            f"{fp.best_reward:.1f}",
+        )
+    console.print(table)
+    console.print(f"[green]Map exported:[/green] {map_path}")
+    console.print(f"[green]Summary exported:[/green] {md_path}")
+
+
+@app.command()
+def spend(
+    trip_id: Optional[str] = typer.Option(None, "--trip-id", help="Optional trip ID filter."),
+) -> None:
+    """Display cumulative OpenRouter spend and model tier usage from SQLite."""
+    settings = load_settings()
+    store = SQLiteStore(settings.cache_db_path)
+    try:
+        rows = store.get_usage_summary(trip_id=trip_id)
+        total_usd = store.get_total_spend_usd(trip_id=trip_id)
+        table = Table(title=f"OpenRouter Usage Ledger ({trip_id or 'ALL TRIPS'})")
+        table.add_column("Tier")
+        table.add_column("Model")
+        table.add_column("Status")
+        table.add_column("Calls", justify="right")
+        table.add_column("Prompt Tok", justify="right")
+        table.add_column("Comp Tok", justify="right")
+        table.add_column("Cost ($)", justify="right")
+        for r in rows:
+            table.add_row(
+                str(r["tier"]),
+                str(r["model_id"]),
+                str(r["status"]),
+                str(r["calls"]),
+                str(r["prompt_tokens"] or 0),
+                str(r["completion_tokens"] or 0),
+                f"${float(r['cost_usd'] or 0.0):.4f}",
+            )
+        console.print(table)
+        console.print(
+            f"Total spend: [bold]${total_usd:.4f}[/bold] / "
+            f"Configured paid cap: [bold]${settings.llm.max_budget_usd:.2f}[/bold]"
+        )
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    app()

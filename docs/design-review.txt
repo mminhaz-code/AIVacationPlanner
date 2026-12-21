@@ -12,3 +12,22 @@ Consult historical weather to understand if days are suitable for going to certa
 API access:
 If free APIs need login use google login.
 
+----------------------
+MileStone 1 review
+
+About top 50% selection:
+Let us just say from one phase to next we shall have about 3 feasible paths, else doing 50% may shrink the candidate path to 1 very easily.
+
+Also you started phase-1 with 3-5 distinct paths. You may raise upto 12 feasible paths, eliminating bottom ones every phase.
+
+There can be upto 75% POI overlap among different paths. This is one reason we should start with larger number of paths.
+
+CLI interface section:
+Why did you pass parameter --intent docs/AIVacationPlanner.md?
+It should be like:
+uv run vplan init --trip-id mytrip --intent mytrip_intent.md
+
+
+
+
+

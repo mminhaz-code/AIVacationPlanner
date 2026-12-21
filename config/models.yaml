@@ -1,0 +1,36 @@
+llm:
+  # Tier 1 (Optional): Paid model with strict cumulative USD budget cap.
+  # Leave paid_model null or max_budget_usd: 0.0 to stay 100% free.
+  paid_model: null
+  max_budget_usd: 0.0
+
+  # Tier 2 (Required): Your chosen primary free model on OpenRouter.
+  primary_free_model: "meta-llama/llama-3.3-70b-instruct:free"
+
+  # Tier 3 (Automatic): If Tier 1 & Tier 2 hit quota/429/503, query OpenRouter's
+  # /api/v1/models catalog and pick any available :free model automatically.
+  enable_dynamic_free_fallback: true
+  dynamic_free_min_context: 16384
+  dynamic_free_preferred_families:
+    - "llama"
+    - "qwen"
+    - "deepseek"
+    - "gemini"
+    - "mistral"
+    - "gemma"
+  cooldown_seconds: 300
+
+  # Throttling & reliability
+  max_rpm: 12
+  timeout_seconds: 60
+  max_repair_attempts: 1
+
+phase1:
+  max_candidate_paths: 12
+  max_poi_overlap: 0.75
+  top_k_paths: 3
+  corridor_buffer_miles: 150.0
+  poi_search_radius_miles: 25.0
+  max_pois_per_corridor: 35
+  poi_eval_batch_size: 12
+  weather_years: 5

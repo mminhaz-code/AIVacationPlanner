@@ -1,0 +1,9 @@
+- Vacation in August 2026.
+- Duration will be max of 11 days (preferably 9 days) - try to include 4 weekend days to reduce time-off from office.
+- Road-trip will start from Bothell, WA.
+- It should include Rocky Mountain National Park and Arches National Park.
+- We would also prefer to visit Canyonlands National Park if time allows, though it is not a hard requirement.
+- We always carry an America the Beautiful annual pass and a Washington State Discover Pass.
+- We are interested in National Parks, State parks, Natural wonders, museums, famous architectures.
+- Driving in a day should not be more than 12 hours - prefer it to be less than 9 hours.
+- Will take some food, but buy food from grocery stores on the way. Need good vegetarian, sea-food or halal restaurants on the way too.

@@ -1,0 +1,14 @@
+Intent:
+The whole intent may not be parsable to a json. It may also give some hint - for example, we always carry America Is Beautiful pass. Or we may have state pass park for certain state. It may also show preferece for visiting certain place, but not necessarily hard requirement.
+
+Model:
+1. I shall mention the free model to be used.
+2. If I mentioned paid model, I shall be able to mention max to be spent in total, else it will fall back to the free model mentioned.
+3. If quota for both of the above reached, then any available free model will be used.
+
+POI finding:
+Consult historical weather to understand if days are suitable for going to certain POI. Consider like early August vs late August weather in my example.
+
+API access:
+If free APIs need login use google login.
+

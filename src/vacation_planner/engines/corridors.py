@@ -1,9 +1,8 @@
-"""Step 2: Generates up to 12 diverse candidate round-trip paths (<= 75% POI overlap) + historical weather."""
+"""Step 2: Route-first corridor generator (up to 12 paths, <=75% POI overlap, US/Canada generic, city anchors)."""
 
 from __future__ import annotations
 
 import itertools
-import math
 
 from geopy.distance import geodesic
 
@@ -14,7 +13,8 @@ from vacation_planner.models.path import CorridorDiscoveryOutput, CorridorLoop
 from vacation_planner.models.poi import RawPOI
 from vacation_planner.tools.nps import NPSClient
 from vacation_planner.tools.osm import OSMDiscoveryClient
-from vacation_planner.tools.routing import RoutingProvider
+from vacation_planner.tools.regions import detect_regions_along_points
+from vacation_planner.tools.routing import RouteResult, RoutingProvider
 from vacation_planner.tools.weather import OpenMeteoClient, cluster_key_for_point
 
 
@@ -27,31 +27,81 @@ def poi_jaccard_overlap(pois_a: list[str], pois_b: list[str]) -> float:
     return len(set_a & set_b) / len(union) if union else 0.0
 
 
-def _distance_to_polyline_miles(point: GeoPoint, polyline: list[tuple[float, float]]) -> float:
-    """Approximate minimum geodesic distance (miles) from a point to a sampled polyline."""
+def _cumulative_polyline_miles(polyline: list[tuple[float, float]]) -> list[float]:
+    """Return cumulative road miles at each vertex along a polyline."""
     if not polyline:
-        return 9999.0
-    step = max(1, len(polyline) // 60)
-    sampled = polyline[::step] + [polyline[-1]]
-    return min(geodesic((point.lat, point.lon), (lat, lon)).miles for lat, lon in sampled)
+        return []
+    cum = [0.0]
+    for a, b in zip(polyline, polyline[1:]):
+        cum.append(cum[-1] + geodesic(a, b).miles)
+    return cum
 
 
-def _progress_along_polyline(point: GeoPoint, polyline: list[tuple[float, float]]) -> int:
-    """Index of the closest polyline vertex to preserve natural road-trip ordering."""
+def _distance_and_mile_marker(
+    point: GeoPoint,
+    polyline: list[tuple[float, float]],
+    cum_miles: list[float],
+) -> tuple[float, float]:
+    """
+    Project a POI onto the road polyline and return:
+      (min_distance_miles_from_road, cumulative_road_mile_marker).
+    Using actual road polylines ensures true travel-path ordering.
+    """
     if not polyline:
-        return 0
-    best_idx = 0
-    best_d = float("inf")
-    for idx, (lat, lon) in enumerate(polyline):
-        d = (point.lat - lat) ** 2 + (point.lon - lon) ** 2
-        if d < best_d:
-            best_d = d
-            best_idx = idx
-    return best_idx
+        return 9999.0, 0.0
+    best_dist = float("inf")
+    best_mile = 0.0
+    step = max(1, len(polyline) // 120)
+    indices = list(range(0, len(polyline), step))
+    if indices[-1] != len(polyline) - 1:
+        indices.append(len(polyline) - 1)
+
+    for idx in indices:
+        lat, lon = polyline[idx]
+        d = geodesic((point.lat, point.lon), (lat, lon)).miles
+        if d < best_dist:
+            best_dist = d
+            best_mile = cum_miles[idx]
+    return round(best_dist, 2), round(best_mile, 2)
+
+
+def _sample_polyline_every_miles(
+    polyline: list[tuple[float, float]],
+    interval_miles: float = 120.0,
+    max_samples: int = 8,
+) -> list[GeoPoint]:
+    """Sample representative highway points along a routed polyline for corridor POI discovery."""
+    if not polyline:
+        return []
+    cum = _cumulative_polyline_miles(polyline)
+    total = cum[-1]
+    if total < 20.0:
+        mid = polyline[len(polyline) // 2]
+        return [GeoPoint(lat=mid[0], lon=mid[1])]
+
+    effective_interval = max(interval_miles, total / max(1, max_samples))
+    samples: list[GeoPoint] = []
+    next_target = effective_interval * 0.5
+    for idx, m in enumerate(cum):
+        if m >= next_target and len(samples) < max_samples:
+            samples.append(GeoPoint(lat=polyline[idx][0], lon=polyline[idx][1]))
+            next_target += effective_interval
+    return samples
 
 
 class CorridorGenerator:
-    """Generates up to 12 candidate loops (<= 75% POI overlap), discovers POIs, and attaches weather."""
+    """
+    Route-first candidate corridor generator:
+      1. Queries real road-network directions (including highway alternatives) connecting
+         origin and mandatory anchors in both CW and CCW orientations.
+      2. Dynamically detects US states / Canadian provinces crossed by those road corridors
+         (no hard-coded regional state lists!).
+      3. Discovers multi-category POIs (National Parks, State/Provincial Parks, Natural Wonders,
+         Museums, Architecture) along the real driving corridors AND around every anchor hub
+         (supporting city anchors like Moab or Denver as well as park anchors).
+      4. Generates up to 12 diverse candidate paths (<= 75% POI overlap), ordered strictly by
+         cumulative road-mile marker along each loop, and attaches 5-year historical weather.
+    """
 
     def __init__(
         self,
@@ -67,45 +117,116 @@ class CorridorGenerator:
         self.weather_client = weather_client
         self.settings = settings
 
-    def _build_seed_pois(self, intent: TripIntent) -> list[RawPOI]:
-        """Collect mandatory anchors, preferred places, and regional curated/NPS POIs inside bounding ellipse."""
-        if intent.origin.geo is None:
-            raise ValueError(f"Origin '{intent.origin.name}' could not be geocoded.")
+    def _effective_search_radius_miles(self, intent: TripIntent) -> float:
+        """Honor user-expanded corridor_search_radius_miles from subsequent refinement rounds."""
+        if intent.corridor_search_radius_miles is not None:
+            return intent.corridor_search_radius_miles
+        return self.settings.poi_search_radius_miles
 
+    def _discover_base_road_corridors(
+        self, origin_geo: GeoPoint, anchor_geos: list[GeoPoint]
+    ) -> list[tuple[str, list[GeoPoint], RouteResult]]:
+        """
+        Step 2a: Query actual highway routes (including alternatives) between origin & anchors
+        before deciding which regions/POIs to search — avoiding 'as-the-crow-flies' bias.
+        """
+        base_routes: list[tuple[str, list[GeoPoint], RouteResult]] = []
+
+        # Outbound + anchor-to-anchor + return legs, querying highway alternatives
+        orientations: list[tuple[str, list[GeoPoint]]] = [
+            ("Direct Highway Loop (CW)", [origin_geo] + anchor_geos + [origin_geo])
+        ]
+        if len(anchor_geos) >= 2:
+            orientations.append(
+                ("Direct Highway Loop (CCW)", [origin_geo] + list(reversed(anchor_geos)) + [origin_geo])
+            )
+
+        for label, wps in orientations:
+            # Query leg-by-leg alternatives for first & last legs so major highway alternatives
+            # (e.g. northern I-90/Yellowstone vs southern I-84/SLC) are captured naturally.
+            alts = self.routing.route_alternatives(wps, max_alternatives=3)
+            for alt_idx, rt in enumerate(alts):
+                suffix = f" (Alt {alt_idx + 1})" if alt_idx > 0 else ""
+                base_routes.append((f"{label}{suffix}", wps, rt))
+
+        # Also query outbound highway alternatives directly from origin to each anchor
+        for a_idx, a_geo in enumerate(anchor_geos):
+            leg_alts = self.routing.route_alternatives([origin_geo, a_geo], max_alternatives=3)
+            for alt_idx, leg_rt in enumerate(leg_alts[1:], start=2):
+                # Stitch alternative outbound leg with standard remaining loop
+                other_anchors = [g for i, g in enumerate(anchor_geos) if i != a_idx]
+                rem_wps = [a_geo] + other_anchors + [origin_geo]
+                rem_rt = self.routing.route(rem_wps)
+                combined_poly = leg_rt.polyline + rem_rt.polyline[1:]
+                combined_rt = RouteResult(
+                    duration_hours=round(leg_rt.duration_hours + rem_rt.duration_hours, 2),
+                    distance_miles=round(leg_rt.distance_miles + rem_rt.distance_miles, 1),
+                    polyline=combined_poly,
+                )
+                base_routes.append(
+                    (f"Highway Alternative {alt_idx} via Anchor {a_idx + 1}", [origin_geo, a_geo] + other_anchors + [origin_geo], combined_rt)
+                )
+
+        return base_routes
+
+    def _discover_pois_along_corridors(
+        self,
+        intent: TripIntent,
+        base_routes: list[tuple[str, list[GeoPoint], RouteResult]],
+        query_osm: bool,
+    ) -> list[RawPOI]:
+        """
+        Step 2b: Discover multi-category POIs (NP, State/Provincial Parks, Natural Wonders,
+        Museums, Architecture) along the real road polylines AND around every anchor hub.
+        """
         anchors = [a for a in intent.mandatory_anchors if a.geo is not None]
-        if not anchors:
-            raise ValueError("At least one geocoded mandatory anchor is required.")
+        search_radius_mi = self._effective_search_radius_miles(intent)
+        corridor_buffer_mi = max(search_radius_mi * 2.5, self.settings.corridor_buffer_miles)
 
-        # Compute bounding ellipse around origin + anchors
-        all_pts = [intent.origin.geo] + [a.geo for a in anchors if a.geo]
-        center_lat = sum(p.lat for p in all_pts) / len(all_pts)
-        center_lon = sum(p.lon for p in all_pts) / len(all_pts)
-        max_radius_mi = max(
-            geodesic((center_lat, center_lon), (p.lat, p.lon)).miles for p in all_pts
-        )
-        search_radius_mi = max_radius_mi + self.settings.corridor_buffer_miles
+        # Dynamically detect all US states & Canadian provinces crossed by the routed corridors
+        all_poly_pts: list[tuple[float, float]] = []
+        for _, _, rt in base_routes:
+            all_poly_pts.extend(rt.polyline)
+        for a in anchors:
+            if a.geo:
+                all_poly_pts.append((a.geo.lat, a.geo.lon))
 
-        states = sorted(
-            {p.state_code for p in ([intent.origin] + anchors + intent.preferred_places) if p.state_code}
-            | {"WA", "ID", "MT", "WY", "UT", "CO", "OR", "NV"}
+        us_states = detect_regions_along_points(
+            all_poly_pts, buffer_deg=max(0.75, corridor_buffer_mi / 69.0), us_only=True
         )
-        catalog = self.nps_client.fetch_parks_by_states(states)
+        nps_catalog = self.nps_client.fetch_parks_by_states(us_states)
 
         avoid_lower = {a.strip().lower() for a in intent.avoid_places}
         mandatory_names = {a.name.strip().lower() for a in anchors}
         preferred_map = {p.name.strip().lower(): p for p in intent.preferred_places}
 
         pois_by_id: dict[str, RawPOI] = {}
-        for poi in catalog:
+
+        def _register_poi(poi: RawPOI) -> None:
             if poi.name.strip().lower() in avoid_lower:
-                continue
-            dist = geodesic((center_lat, center_lon), (poi.geo.lat, poi.geo.lon)).miles
+                return
+            # Deduplicate within 1 km of an already-registered POI
+            for existing in pois_by_id.values():
+                if geodesic((poi.geo.lat, poi.geo.lon), (existing.geo.lat, existing.geo.lon)).km < 1.0:
+                    existing.is_mandatory = existing.is_mandatory or poi.is_mandatory
+                    existing.is_preferred = existing.is_preferred or poi.is_preferred
+                    existing.priority_boost = max(existing.priority_boost, poi.priority_boost)
+                    return
+            pois_by_id[poi.poi_id] = poi
+
+        # 1. Filter NPS + curated parks by distance to ANY real road corridor (NOT a geodesic circle!)
+        base_cum_list = [(_cumulative_polyline_miles(rt.polyline), rt.polyline) for _, _, rt in base_routes]
+        for poi in nps_catalog:
             is_mand = any(m in poi.name.lower() or poi.name.lower() in m for m in mandatory_names)
             pref_match = next(
                 (v for k, v in preferred_map.items() if k in poi.name.lower() or poi.name.lower() in k),
                 None,
             )
-            if not is_mand and pref_match is None and dist > search_radius_mi:
+            min_dist_to_any_route = min(
+                (_distance_and_mile_marker(poi.geo, poly, cum)[0] for cum, poly in base_cum_list),
+                default=9999.0,
+            )
+            if not is_mand and pref_match is None and min_dist_to_any_route > corridor_buffer_mi:
                 continue
             if not is_mand and pref_match is None and intent.interests and poi.category not in intent.interests:
                 continue
@@ -114,24 +235,25 @@ class CorridorGenerator:
             if pref_match is not None:
                 poi.is_preferred = True
                 poi.priority_boost = max(poi.priority_boost, pref_match.priority_boost)
-            pois_by_id[poi.poi_id] = poi
+            _register_poi(poi)
 
-        # Ensure every mandatory anchor & preferred place is present even if not in NPS catalog
+        # 2. Ensure every mandatory anchor & preferred place is registered (including city anchors like Moab/Denver)
         for idx, anchor in enumerate(anchors):
             if not any(
                 anchor.name.lower() in p.name.lower() or p.name.lower() in anchor.name.lower()
                 for p in pois_by_id.values()
             ):
-                pid = f"anchor_{idx + 1}"
-                pois_by_id[pid] = RawPOI(
-                    poi_id=pid,
-                    name=anchor.name,
-                    category=anchor.category or "national_park",
-                    geo=anchor.geo,  # type: ignore[arg-type]
-                    state_code=anchor.state_code,
-                    source="user_anchor",
-                    is_mandatory=True,
-                    popularity_hint=9.5,
+                _register_poi(
+                    RawPOI(
+                        poi_id=f"anchor_{idx + 1}",
+                        name=anchor.name,
+                        category=anchor.category or "city_hub",
+                        geo=anchor.geo,  # type: ignore[arg-type]
+                        state_code=anchor.state_code,
+                        source="user_anchor",
+                        is_mandatory=True,
+                        popularity_hint=9.5,
+                    )
                 )
 
         for idx, pref in enumerate(intent.preferred_places):
@@ -141,18 +263,46 @@ class CorridorGenerator:
                 pref.name.lower() in p.name.lower() or p.name.lower() in pref.name.lower()
                 for p in pois_by_id.values()
             ):
-                pid = f"pref_{idx + 1}"
-                pois_by_id[pid] = RawPOI(
-                    poi_id=pid,
-                    name=pref.name,
-                    category=pref.category or "natural_wonder",
-                    geo=pref.geo,
-                    state_code=pref.state_code,
-                    source="user_preferred",
-                    is_preferred=True,
-                    priority_boost=pref.priority_boost,
-                    popularity_hint=8.8,
+                _register_poi(
+                    RawPOI(
+                        poi_id=f"pref_{idx + 1}",
+                        name=pref.name,
+                        category=pref.category or "natural_wonder",
+                        geo=pref.geo,
+                        state_code=pref.state_code,
+                        source="user_preferred",
+                        is_preferred=True,
+                        priority_boost=pref.priority_boost,
+                        popularity_hint=8.8,
+                    )
                 )
+
+        # 3. Live OSM Overpass + Wikipedia discovery:
+        #    (a) Around EVERY anchor hub (crucial for city anchors like Moab/Denver and state parks like Valley of Fire!)
+        #    (b) Along sampled highway points of the primary road corridors
+        if query_osm:
+            anchor_radius_m = int(min(100.0, max(45.0, search_radius_mi * 1.5)) * 1609.34)
+            for anchor in anchors:
+                if anchor.geo is None:
+                    continue
+                for op in self.osm_client.discover_near_point(
+                    center=anchor.geo,
+                    radius_meters=anchor_radius_m,
+                    interests=intent.interests,
+                    limit=15,
+                ):
+                    _register_poi(op)
+
+            corridor_radius_m = int(min(60.0, max(25.0, search_radius_mi)) * 1609.34)
+            for _, _, rt in base_routes[:2]:
+                for sample_pt in _sample_polyline_every_miles(rt.polyline, interval_miles=180.0, max_samples=5):
+                    for op in self.osm_client.discover_near_point(
+                        center=sample_pt,
+                        radius_meters=corridor_radius_m,
+                        interests=intent.interests,
+                        limit=8,
+                    ):
+                        _register_poi(op)
 
         return list(pois_by_id.values())
 
@@ -170,99 +320,92 @@ class CorridorGenerator:
             poi.weather_profile = cluster_cache[key]  # type: ignore[assignment]
 
     def generate(self, intent: TripIntent, query_osm: bool = True) -> CorridorDiscoveryOutput:
-        """Generate up to max_candidate_paths (12) candidate loops with <= 75% POI overlap."""
+        """Generate up to 12 route-ordered candidate paths (<= 75% POI overlap) with historical weather."""
         origin_geo = intent.origin.geo
-        assert origin_geo is not None
+        if origin_geo is None:
+            raise ValueError(f"Origin '{intent.origin.name}' could not be geocoded.")
 
-        seed_pois = self._build_seed_pois(intent)
-        mandatory_pois = [p for p in seed_pois if p.is_mandatory]
+        anchor_geos = [a.geo for a in intent.mandatory_anchors if a.geo is not None]
+        if not anchor_geos:
+            raise ValueError("At least one geocoded mandatory anchor is required.")
+
+        search_radius_mi = self._effective_search_radius_miles(intent)
+
+        # 1. Start from real road driving directions (including highway alternatives)
+        base_routes = self._discover_base_road_corridors(origin_geo, anchor_geos)
+
+        # 2. Discover multi-category POIs along those corridors & around anchor hubs
+        discovered_pois = self._discover_pois_along_corridors(intent, base_routes, query_osm=query_osm)
+        all_pois_by_id = {p.poi_id: p for p in discovered_pois}
+
+        mandatory_pois = [p for p in discovered_pois if p.is_mandatory]
         magnet_pois = sorted(
-            [p for p in seed_pois if not p.is_mandatory],
+            [p for p in discovered_pois if not p.is_mandatory],
             key=lambda p: (p.is_preferred, p.popularity_hint),
             reverse=True,
         )
 
-        # Build diverse loop templates:
-        #   - Direct loop (clockwise & counter-clockwise)
-        #   - Single-magnet detours (top magnets)
-        #   - Paired outbound + return magnet loops (parks, culture/museums, scenic)
-        templates: list[tuple[str, str, list[RawPOI]]] = []
-        templates.append(("Direct Fast Loop (CW)", "direct_fast", list(mandatory_pois)))
-        if len(mandatory_pois) >= 2:
-            templates.append(
-                ("Direct Fast Loop (CCW)", "direct_fast_reverse", list(reversed(mandatory_pois)))
-            )
+        # 3. Build candidate loop templates:
+        #    - Every distinct base highway alternative
+        #    - Single-magnet detour loops (e.g., Yellowstone, Valley of Fire, museums)
+        #    - Paired outbound + return magnet loops to reach up to 12 diverse candidates
+        candidate_specs: list[tuple[str, str, list[RawPOI], RouteResult | None]] = []
+        for label, _, rt in base_routes:
+            candidate_specs.append((label, "highway_direct", list(mandatory_pois), rt))
 
         top_magnets = magnet_pois[:8]
         for mag in top_magnets[:5]:
-            templates.append((f"Via {mag.name}", f"magnet_{mag.category}", [mag] + mandatory_pois))
+            candidate_specs.append((f"Via {mag.name}", f"magnet_{mag.category}", [mag] + mandatory_pois, None))
 
-        # Two-magnet combinations (one outbound, one return) for up to 12 rich variations
         for m1, m2 in itertools.combinations(top_magnets[:6], 2):
             if geodesic((m1.geo.lat, m1.geo.lon), (m2.geo.lat, m2.geo.lon)).miles < 80.0:
                 continue
-            theme = "culture_mix" if "museum" in (m1.category, m2.category) or "architecture" in (m1.category, m2.category) else "multi_park"
-            templates.append(
-                (f"{m1.name} + {m2.name} Loop", theme, [m1] + mandatory_pois + [m2])
+            theme = (
+                "culture_mix"
+                if "museum" in (m1.category, m2.category) or "architecture" in (m1.category, m2.category)
+                else "multi_park"
             )
-            if len(templates) >= self.settings.max_candidate_paths * 2:
+            candidate_specs.append(
+                (f"{m1.name} + {m2.name} Loop", theme, [m1] + mandatory_pois + [m2], None)
+            )
+            if len(candidate_specs) >= self.settings.max_candidate_paths * 2:
                 break
 
         max_raw_drive_hours = (
             intent.date_window.max_days * intent.driving_limits.max_daily_hours * 0.78
         )
 
-        all_pois_by_id: dict[str, RawPOI] = {p.poi_id: p for p in seed_pois}
         accepted_corridors: list[CorridorLoop] = []
-
-        for idx, (label, theme, stop_pois) in enumerate(templates):
+        for label, theme, stop_pois, precomputed_rt in candidate_specs:
             if len(accepted_corridors) >= self.settings.max_candidate_paths:
                 break
 
             waypoints = [origin_geo] + [p.geo for p in stop_pois] + [origin_geo]
-            route_res = self.routing.route(waypoints)
+            route_res = precomputed_rt or self.routing.route(waypoints)
             if route_res.duration_hours > max_raw_drive_hours:
                 continue
 
-            # Optional OSM discovery along 2 midpoints of the first 4 corridors to keep runtime fast
-            if query_osm and idx < 4 and len(route_res.polyline) >= 6:
-                sample_indices = [len(route_res.polyline) // 3, (2 * len(route_res.polyline)) // 3]
-                for s_idx in sample_indices:
-                    slat, slon = route_res.polyline[s_idx]
-                    osm_pois = self.osm_client.discover_near_point(
-                        GeoPoint(lat=slat, lon=slon),
-                        radius_meters=int(self.settings.poi_search_radius_miles * 1609.34),
-                        interests=intent.interests,
-                        limit=6,
-                    )
-                    for op in osm_pois:
-                        # Deduplicate within 1 km of an existing POI
-                        if not any(
-                            geodesic((op.geo.lat, op.geo.lon), (ep.geo.lat, ep.geo.lon)).km < 1.0
-                            for ep in all_pois_by_id.values()
-                        ):
-                            all_pois_by_id[op.poi_id] = op
+            cum_miles = _cumulative_polyline_miles(route_res.polyline)
 
-            # Collect all POIs within corridor buffer of this loop's polyline
-            corridor_poi_candidates: list[RawPOI] = []
+            # Attach all POIs within corridor buffer of this loop's real road polyline
+            scored_on_route: list[tuple[RawPOI, float, float]] = []
             for poi in all_pois_by_id.values():
-                if poi.is_mandatory or poi in stop_pois:
-                    corridor_poi_candidates.append(poi)
-                    continue
-                dist_mi = _distance_to_polyline_miles(poi.geo, route_res.polyline)
-                if dist_mi <= self.settings.poi_search_radius_miles * 2.0:
-                    corridor_poi_candidates.append(poi)
+                dist_mi, mile_marker = _distance_and_mile_marker(poi.geo, route_res.polyline, cum_miles)
+                if poi.is_mandatory or poi in stop_pois or dist_mi <= search_radius_mi * 2.0:
+                    scored_on_route.append((poi, dist_mi, mile_marker))
 
             # Cap to max_pois_per_corridor (keeping mandatory + preferred + highest popularity)
-            corridor_poi_candidates.sort(
-                key=lambda p: (p.is_mandatory, p.is_preferred, p.popularity_hint),
+            scored_on_route.sort(
+                key=lambda item: (item[0].is_mandatory, item[0].is_preferred, item[0].popularity_hint, -item[1]),
                 reverse=True,
             )
-            selected_pois = corridor_poi_candidates[: self.settings.max_pois_per_corridor]
+            selected_tuples = scored_on_route[: self.settings.max_pois_per_corridor]
 
-            # Order POIs along the loop polyline
-            selected_pois.sort(key=lambda p: _progress_along_polyline(p.geo, route_res.polyline))
+            # Order POIs strictly by cumulative road-mile marker along the travel path!
+            selected_tuples.sort(key=lambda item: item[2])
+            selected_pois = [item[0] for item in selected_tuples]
             ordered_ids = [p.poi_id for p in selected_pois]
+            mile_map = {item[0].poi_id: item[2] for item in selected_tuples}
 
             # Enforce <= 75% POI overlap rule against already accepted paths
             if any(
@@ -278,7 +421,6 @@ class CorridorGenerator:
             leg_hours: dict[str, float] = {}
             for i in range(len(seq_ids) - 1):
                 leg_hours[f"{seq_ids[i]}->{seq_ids[i + 1]}"] = matrix[i][i + 1]
-                # Also store skip-1 legs for fast pruning in Step 5
                 if i + 2 < len(seq_ids):
                     leg_hours[f"{seq_ids[i]}->{seq_ids[i + 2]}"] = matrix[i][i + 2]
 
@@ -295,10 +437,10 @@ class CorridorGenerator:
                     baseline_drive_hours=max(route_res.duration_hours, total_drive),
                     baseline_distance_miles=route_res.distance_miles,
                     leg_drive_hours=leg_hours,
+                    poi_route_order_miles=mile_map,
                 )
             )
 
-        # Keep only POIs referenced by at least one accepted corridor
         used_ids = {pid for c in accepted_corridors for pid in c.poi_ids}
         final_pois = [p for pid, p in all_pois_by_id.items() if pid in used_ids]
         self._enrich_weather(final_pois, intent)

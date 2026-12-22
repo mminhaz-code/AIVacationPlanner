@@ -158,3 +158,73 @@ def test_top_k_3_selection_from_many_candidates() -> None:
     assert [fp.rank for fp in selected] == [1, 2, 3]
     assert feasible[3].selected_for_phase2 is False
     assert feasible[4].selected_for_phase2 is False
+
+
+def test_route_mile_ordering_basecamp_hub_and_underfill_suggestions() -> None:
+    from vacation_planner.engines.feasibility import (
+        group_into_basecamp_clusters,
+        order_pois_along_route,
+    )
+
+    intent = _make_intent(max_days=9)
+    intent.date_window.preferred_days = 9
+
+    # Two close POIs near Moab (within ~25 mi) should cluster into one multi-night Basecamp Hub
+    arches = EvaluatedPOI(
+        poi_id="nps_arch",
+        name="Arches National Park",
+        category="national_park",
+        geo=GeoPoint(lat=38.7331, lon=-109.5925),
+        source="test",
+        is_mandatory=True,
+        wow_score=9.6,
+        recommended_duration_hrs=7.0,
+    )
+    dead_horse = EvaluatedPOI(
+        poi_id="sp_dead_horse",
+        name="Dead Horse Point State Park",
+        category="state_park",
+        geo=GeoPoint(lat=38.4706, lon=-109.7405),
+        source="test",
+        is_mandatory=False,
+        wow_score=8.5,
+        recommended_duration_hrs=6.0,
+    )
+
+    corridor = CorridorLoop(
+        path_id="path_hub",
+        name="Moab Hub Loop",
+        poi_ids=["sp_dead_horse", "nps_arch"],  # intentionally unsorted input
+        poi_route_order_miles={"nps_arch": 800.0, "sp_dead_horse": 825.0},
+        baseline_drive_hours=24.0,
+        baseline_distance_miles=1300.0,
+        leg_drive_hours={
+            "origin->nps_arch": 4.0,
+            "nps_arch->sp_dead_horse": 0.6,
+            "sp_dead_horse->origin": 4.0,
+        },
+    )
+
+    ordered = order_pois_along_route([dead_horse, arches], corridor)
+    assert [p.poi_id for p in ordered] == ["nps_arch", "sp_dead_horse"]
+
+    clusters = group_into_basecamp_clusters(ordered)
+    assert len(clusters) == 1
+    assert len(clusters[0]) == 2
+
+    reward_engine = RewardEngine()
+    scored = reward_engine.score_all([corridor], ordered, intent)
+    feasible = FeasibilitySolver(reward_engine).solve_all(
+        corridors=[corridor],
+        scored_paths=scored,
+        evaluated_pois=ordered,
+        intent=intent,
+        top_k=3,
+    )
+    fp = feasible[0]
+    assert fp.is_feasible is True
+    assert any(d.basecamp_hub is not None for d in fp.days)
+    # Only ~3 days packed vs preferred_days=9 -> triggers underfill refinement suggestions!
+    assert fp.is_underfilled is True
+    assert len(fp.refinement_suggestions) >= 2
+    assert any("vplan refine" in s for s in fp.refinement_suggestions)

@@ -25,6 +25,10 @@ class CorridorLoop(BaseModel):
         default_factory=dict,
         description="Cached pairwise driving hours keyed by 'from_id->to_id'.",
     )
+    poi_route_order_miles: dict[str, float] = Field(
+        default_factory=dict,
+        description="Cumulative road mile marker along the directional loop for each POI.",
+    )
 
 
 class CorridorDiscoveryOutput(BaseModel):
@@ -85,6 +89,8 @@ class DayPlan(BaseModel):
     visit_hours: float
     active_hours: float
     is_stretch_day: bool = False
+    basecamp_hub: str | None = None
+    is_hub_day_trip: bool = False
     stops: list[DayStop] = Field(default_factory=list)
     overnight_geo: GeoPoint
     overnight_label: str = ""
@@ -99,6 +105,8 @@ class FeasiblePath(BaseModel):
     theme: str
     is_feasible: bool
     infeasibility_reason: str | None = None
+    is_underfilled: bool = False
+    refinement_suggestions: list[str] = Field(default_factory=list)
     selected_for_phase2: bool = False
     rank: int | None = None
 

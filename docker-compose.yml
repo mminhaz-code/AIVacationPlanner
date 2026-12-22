@@ -1,0 +1,23 @@
+services:
+  vplan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-vacation-planner:dev
+    container_name: ai-vacation-planner
+    # Loads OPENROUTER_API_KEY and optional API keys from local .env (if present)
+    env_file:
+      - path: .env
+        required: false
+    # Bind-mount workspace, cache, config, and source for fast iteration without rebuilding
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+      - ./config:/app/config
+      - ./trips:/app/trips
+      - ./cache:/app/cache
+    # Ready for Milestone 4 Streamlit localhost testing (http://localhost:8501)
+    ports:
+      - "8501:8501"
+    stdin_open: true
+    tty: true

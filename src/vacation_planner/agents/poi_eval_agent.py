@@ -1,4 +1,4 @@
-"""Step 3: Batched POIEvaluatorAgent with pass-fee zeroing and user_override preservation."""
+"""Step 3: Batched POIEvaluatorAgent with rich rubric explanations, pass-fee zeroing, and override preservation."""
 
 from __future__ import annotations
 
@@ -21,19 +21,49 @@ NOVELTY_MAP = {
 
 
 class _SinglePOIEval(BaseModel):
-    poi_id: str
-    wow_score: float = Field(ge=1.0, le=10.0)
-    wow_rationale: str = ""
-    recommended_duration_hrs: float = Field(ge=0.5, le=16.0)
-    best_time_of_day: str = "any"
-    novelty_tag: str = "standard"
-    estimated_entry_fee_usd: float = Field(default=0.0, ge=0.0)
-    requires_advance_ticket: bool = False
-    weather_advisory: str = ""
+    poi_id: str = Field(description="Exact poi_id string copied verbatim from the input POI.")
+    wow_score: float = Field(
+        ge=1.0,
+        le=10.0,
+        description="Sightseeing wow factor (1.0-10.0): 9-10 iconic bucket-list, 7.5-8.9 standout park/landmark, 6-7.4 solid stop, 4-5.9 minor, <4 skip.",
+    )
+    wow_rationale: str = Field(
+        default="",
+        description="One concise sentence explaining why this POI earned its wow_score for a family road trip.",
+    )
+    recommended_duration_hrs: float = Field(
+        ge=0.5,
+        le=16.0,
+        description="Realistic family sightseeing time on-site in hours (0.5-12.0), excluding highway driving.",
+    )
+    best_time_of_day: str = Field(
+        default="any",
+        description="Best time to visit: 'morning' (hot desert or afternoon-storm mountain parks), 'afternoon', or 'any'.",
+    )
+    novelty_tag: str = Field(
+        default="standard",
+        description="Uniqueness tier: 'bucket_list', 'high', or 'standard'.",
+    )
+    estimated_entry_fee_usd: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Standard vehicle or family-of-4 list entry fee in USD before pass discounts (0.0 if free).",
+    )
+    requires_advance_ticket: bool = Field(
+        default=False,
+        description="True if summer timed-entry permits or advance reservations are typically required.",
+    )
+    weather_advisory: str = Field(
+        default="",
+        description="Actionable weather guidance comparing the historical sub-windows (e.g., heat or thunderstorm timing).",
+    )
 
 
 class _BatchPOIEvalResponse(BaseModel):
-    evaluations: list[_SinglePOIEval] = Field(default_factory=list)
+    evaluations: list[_SinglePOIEval] = Field(
+        default_factory=list,
+        description="One evaluation object per input POI, in the same order.",
+    )
 
 
 def compute_effective_fee(
@@ -76,6 +106,35 @@ class POIEvaluatorAgent:
             for lbl, st in poi.weather_profile.windows.items()
         }
 
+    def build_user_prompt(self, batch: list[RawPOI], intent: TripIntent) -> str:
+        """Build a clear, self-contained evaluation prompt explaining the wow rubric and schema."""
+        batch_payload = [
+            {
+                "poi_id": p.poi_id,
+                "name": p.name,
+                "category": p.category,
+                "state_code": p.state_code,
+                "is_mandatory": p.is_mandatory,
+                "is_preferred": p.is_preferred,
+                "description": p.description[:250],
+                "opening_hours": p.opening_hours,
+                "list_entry_fee_usd": p.list_entry_fee_usd,
+                "weather_by_window": self._summarize_weather_for_prompt(p),
+            }
+            for p in batch
+        ]
+        return (
+            "Evaluate EVERY POI below for a budget-conscious extended family road trip.\n"
+            f"- Traveler interests: {intent.interests}\n"
+            f"- Traveler soft hints (factor these into wow_score and duration): {intent.unparsed_hints}\n"
+            "- Score wow_score on 1.0-10.0: 9-10 = iconic bucket-list park/wonder, "
+            "7.5-8.9 = standout state park/monument/museum, 6-7.4 = good scenic/cultural stop, <6 = minor.\n"
+            "- Give realistic family sightseeing durations (e.g., major National Park 5-8h, State Park 2-4h, museum 2-3h).\n"
+            "- Use weather_by_window to recommend best_time_of_day and write a concise weather_advisory.\n\n"
+            f"REQUIRED JSON SCHEMA:\n{json.dumps(_BatchPOIEvalResponse.model_json_schema(), indent=2)}\n\n"
+            f"POIS TO EVALUATE:\n{json.dumps(batch_payload, indent=2)}"
+        )
+
     def evaluate_all(
         self,
         raw_pois: list[RawPOI],
@@ -93,27 +152,7 @@ class POIEvaluatorAgent:
         eval_by_id: dict[str, _SinglePOIEval] = {}
         for batch_idx in range(0, len(raw_pois), self.batch_size):
             batch = raw_pois[batch_idx : batch_idx + self.batch_size]
-            batch_payload = [
-                {
-                    "poi_id": p.poi_id,
-                    "name": p.name,
-                    "category": p.category,
-                    "state_code": p.state_code,
-                    "is_mandatory": p.is_mandatory,
-                    "is_preferred": p.is_preferred,
-                    "description": p.description[:250],
-                    "opening_hours": p.opening_hours,
-                    "list_entry_fee_usd": p.list_entry_fee_usd,
-                    "weather_by_window": self._summarize_weather_for_prompt(p),
-                }
-                for p in batch
-            ]
-            user_prompt = (
-                f"User interests: {intent.interests}\n"
-                f"User unparsed hints (respect these soft preferences): {intent.unparsed_hints}\n"
-                f"Return JSON matching schema: {_BatchPOIEvalResponse.model_json_schema()}\n\n"
-                f"POIS TO EVALUATE:\n{json.dumps(batch_payload, indent=2)}"
-            )
+            user_prompt = self.build_user_prompt(batch, intent)
 
             resp = self.gateway.complete_structured(
                 task_name=f"poi_eval_batch_{batch_idx // self.batch_size + 1}",
@@ -143,7 +182,6 @@ class POIEvaluatorAgent:
                 req_ticket = raw.requires_advance_ticket or ev.requires_advance_ticket
                 wx_adv = ev.weather_advisory
             else:
-                # Deterministic fallback if LLM omitted one item in a batch
                 wow = min(10.0, max(5.0, raw.popularity_hint or 7.0))
                 rationale = "Baseline score from curated/popularity metadata."
                 dur = 4.0 if raw.category == "national_park" else 2.0

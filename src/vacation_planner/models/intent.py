@@ -123,6 +123,10 @@ class TripIntent(BaseModel):
     parser_assumptions: list[str] = Field(default_factory=list)
     scoring_weights: ScoringWeights = Field(default_factory=ScoringWeights)
     vehicle: VehicleConfig = Field(default_factory=VehicleConfig)
+    # Multi-round iterative refinement state (e.g., expanding corridor radius if trip is under-filled)
+    iteration_round: int = Field(default=1, ge=1)
+    corridor_search_radius_miles: float | None = Field(default=None, gt=0.0)
+    refinement_history: list[str] = Field(default_factory=list)
 
 
 def build_weather_sub_windows(date_window: DateWindow) -> list[SubWindow]:

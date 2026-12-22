@@ -285,10 +285,11 @@ llm:
 
 ## 7. Core Algorithms & Optimization Details
 
-### 7.1 Generating Diverse Candidate Loops (Step 2)
-1. Build a **geographic bounding ellipse** around `origin` and `mandatory_anchors` (buffered by ~150 miles).
-2. Fetch major "magnet" POIs inside the ellipse (National Parks, National Monuments, top State Parks, major museum/architecture hubs, plus any `preferred_places`).
-3. Construct **up to 12 candidate loop paths** by pairing different outbound/return intermediate waypoints and high-value stop variations (allowing up to **75% POI overlap** between paths) and querying OSRM/Geoapify for each loop's polyline and baseline drive time.
+### 7.1 Route-First Candidate Loops & Generic US/Canada Discovery (Step 2)
+1. **Start with Real Road Directions (Not a Geodesic Circle):** Query `OSRMProvider.route_alternatives` / `GeoapifyProvider` for the actual major highway routes (including alternative highways) connecting `origin` and `mandatory_anchors` in both CW and CCW orientations.
+2. **Generic US & Canada Region Detection:** Dynamically detect which of the 50 US states (+ DC) and 13 Canadian provinces/territories intersect the routed highway corridors (zero hard-coded regional state lists).
+3. **Multi-Category & City-Anchor POI Discovery:** Query **NPS API** (for detected US states), **OSM Overpass API** (explicitly targeting State/Provincial Parks like *Valley of Fire*, Natural Wonders, Museums, and Architecture), and **Wikipedia Geosearch** both along sampled highway corridor points and in a dedicated radius around every anchor hub (so city anchors like *Moab* or *Denver* automatically discover surrounding parks).
+4. **Up to 12 Candidate Loops (`<= 75%` POI Overlap):** Pair base highway alternatives, single-magnet detours, and outbound/return magnet combinations (allowing up to `75%` POI Jaccard overlap), projecting every POI onto its **cumulative road-mile marker** along the directional loop.
 
 ### 7.2 Historical Weather Suitability (Step 2 & 3)
 - Split the target travel month into sub-windows (e.g., **Early August: Aug 1–10**, **Mid August: Aug 11–20**, **Late August: Aug 21–31**).
@@ -306,9 +307,11 @@ $$\text{Reward}(P, W) = \sum_{i \in P} \big(\text{wow}_i \times \text{duration}_
 - `pref_boost_i`: `1.0` default; `1.15–1.35` if matched in `preferred_places`.
 - `weather_factor_{i,W}`: `0.6–1.0` blended by `weather_weight` so a great park with manageable morning heat isn't blindly dropped, while clearly showing whether Early vs. Late August scores better.
 
-### 7.4 Deterministic Day-Packing & Meal-Time Geo-Interpolation (Steps 5 & 8)
-- Walks ordered stops from Day 1 (`08:00` departure) enforcing `driving <= 12h` (prefer `< 9h`), `active_hours <= 12h` (`<= 14h` on at most 2 stretch days), `hotel_arrival <= 22:00`, and POI opening hours.
-- Records an interpolated `(timestamp, lat, lon)` trajectory for Step 8 meal-time restaurant searches.
+### 7.4 Route-Ordered Day-Packing, Basecamp Hubs & Multi-Round Refinement (Steps 5 & 8)
+- Orders POIs strictly by their cumulative road-mile marker along the travel path (`order_pois_along_route`).
+- **Basecamp / Hub-and-Spoke Clustering:** Groups consecutive close POIs (`<= 45 miles`, e.g., Arches NP + Canyonlands NP + Dead Horse Point SP near Moab) into a shared multi-night basecamp hotel hub, accounting for back-and-forth `hub -> POI -> hub` day-trip driving.
+- Enforces `driving <= 12h` (prefer `< 9h`), `active_hours <= 12h` (`<= 14h` on at most 2 stretch days), `hotel_arrival <= 22:00`, and records an interpolated `(timestamp, lat, lon)` trajectory for Step 8 meal-time restaurant searches.
+- **Multi-Round Refinement Loop:** If a packed trip is noticeably shorter than `preferred_days` (under-filled because anchors are close), emits actionable `refinement_suggestions` (widen `corridor_search_radius_miles`, add a detour preferred destination, or shorten vacation days) executed via `vplan refine` as Round `N+1`.
 
 ### 7.5 Flexible Date-Window & Cost Optimization (Step 9)
 - Evaluates candidate `(start_date, end_date)` pairs maximizing **4 weekend days** (PTO efficiency) while comparing lodging prices and weather suitability across Early/Mid/Late August.

@@ -26,8 +26,18 @@ CLI interface section:
 Why did you pass parameter --intent docs/AIVacationPlanner.md?
 It should be like:
 uv run vplan init --trip-id mytrip --intent mytrip_intent.md
+---------------------------------------------
+Milestone 1 code review
 
+In corridors.py you computed geoesic based on (center_lat, center_lon). I wonder if this could be wrong. Because this assume driving will happen as if like direct flying. For example, YellowStone NP may not fall in the direct path between Bothell and Rocky Mountain NP, but it falls one of the major routs to Rocky Mountain NP. You may need to determine most common directions to those anchor points that say, google map gives and find areas around the major paths. Another possibility is if anchor points are not far enough, we may want to take a detour covering more points so that vacation last expected number of days. In such case we should increase our search area for POI. We can do in several iterations - at the end of iteration 3 of determining schedule if find that vacation is not long enough we can give suggestion to user to increase radius, shorten vacation, etc. which may be part of another round of intent to route to booking to schedule attempt. Incorporate subsequent rounds with updated intent in design and code.
 
+Also why did you hard-code these states? {"WA", "ID", "MT", "WY", "UT", "CO", "OR", "NV"} This app should be generic. You can at most consider all states and provinces in USA and Canada.
+
+Does NPS client only picks up national parks? What happens my major point of intrest is a state park (example: Valley of Fire in Nevada)? How do you pick up both NP, SP and major beautiful places. I might give you a city name as an anchor knowing that you might find good parks around. Like, I can give you Moab and Denver as anchor destination.
+
+About evalutaton do we not not need to give more explanation as user prompt to evaluate the wow score? How will LLM understand what _SinglePOIEval fields mean?
+
+In feasibility.py how do you order the POIs. These should be ordered in according to how they fall in the tavel path. In some cases we may take hotel near to multiple POI and drive back and forth. I think you need to work on this ordering more. Had you started with some directions (google map or any other source) covering the different round trips covering the anchor points, ordering would be easier. 
 
 
 

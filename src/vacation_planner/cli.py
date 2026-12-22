@@ -17,7 +17,7 @@ from vacation_planner.engines.feasibility import FeasibilitySolver
 from vacation_planner.engines.reward import RewardEngine
 from vacation_planner.exporters.phase1_report import export_phase1_artifacts
 from vacation_planner.llm.router import OpenRouterGateway
-from vacation_planner.models.intent import TripIntent
+from vacation_planner.models.intent import PlaceTarget, TripIntent
 from vacation_planner.models.path import CorridorDiscoveryOutput
 from vacation_planner.models.poi import EvaluatedPOI
 from vacation_planner.storage.sqlite_store import SQLiteStore
@@ -97,9 +97,10 @@ def run_phase1(
             trip_intent = IntentParserAgent(gateway, geocoder, nps_client).parse(trip_id, raw_text)
             ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
 
-        # Step 2: Corridor Generation + POI Discovery + Historical Weather
+        # Step 2: Route-First Corridor Generation + Multi-Category POI Discovery + Historical Weather
         console.print(
-            f"[cyan]Step 2:[/cyan] Generating up to {settings.phase1.max_candidate_paths} candidate loops "
+            f"[cyan]Step 2 (Round {trip_intent.iteration_round}):[/cyan] Routing highway alternatives, "
+            f"building up to {settings.phase1.max_candidate_paths} candidate loops "
             f"(<= {int(settings.phase1.max_poi_overlap * 100)}% POI overlap) & fetching historical weather ..."
         )
         discovery = CorridorGenerator(
@@ -134,6 +135,68 @@ def run_phase1(
 
 
 @app.command()
+def refine(
+    trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
+    radius_miles: Optional[float] = typer.Option(None, "--radius-miles", help="Expand corridor POI search radius (miles)."),
+    shorten_days: Optional[int] = typer.Option(None, "--shorten-days", help="Update preferred_days / max_days for a shorter trip."),
+    add_preferred: Optional[str] = typer.Option(None, "--add-preferred", help="Add a preferred detour park or city for the next round."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
+    skip_osm: bool = typer.Option(False, "--skip-osm", help="Skip live OSM Overpass queries."),
+) -> None:
+    """
+    Start a subsequent planning round (Round N+1) with updated intent parameters
+    (e.g., after an under-filled schedule suggests widening search radius or shortening days).
+    """
+    settings = load_settings()
+    ws = TripWorkspace(settings.trips_dir, trip_id)
+    if not ws.exists(TripWorkspace.STAGE_INTENT):
+        console.print(f"[red]No 01_intent.json found for '{trip_id}'. Run run-phase1 first.[/red]")
+        raise typer.Exit(code=1)
+
+    trip_intent = ws.load_model(TripWorkspace.STAGE_INTENT, TripIntent)
+    changes: list[str] = []
+
+    if radius_miles is not None:
+        trip_intent.corridor_search_radius_miles = radius_miles
+        changes.append(f"corridor_search_radius_miles={radius_miles}")
+    if shorten_days is not None:
+        trip_intent.date_window.preferred_days = shorten_days
+        trip_intent.date_window.max_days = max(shorten_days, min(trip_intent.date_window.max_days, shorten_days + 1))
+        changes.append(f"preferred_days={shorten_days}")
+    if add_preferred:
+        store = SQLiteStore(settings.cache_db_path)
+        try:
+            geocoder = NominatimGeocoder(store=store)
+            nps_client = NPSClient(store=store, api_key=settings.nps_api_key)
+            target = PlaceTarget(name=add_preferred, priority_boost=1.25)
+            curated = nps_client.find_curated_by_name(add_preferred)
+            if curated:
+                target.geo = curated.geo
+                target.state_code = curated.state_code
+                target.category = curated.category
+            else:
+                geo_res = geocoder.geocode(add_preferred)
+                if geo_res:
+                    target.geo, target.state_code = geo_res
+            trip_intent.preferred_places.append(target)
+            changes.append(f"added preferred_place='{add_preferred}'")
+        finally:
+            store.close()
+
+    if not changes:
+        console.print("[yellow]No refinement flags provided. Specify --radius-miles, --shorten-days, or --add-preferred.[/yellow]")
+        raise typer.Exit(code=1)
+
+    trip_intent.iteration_round += 1
+    trip_intent.refinement_history.append(f"Round {trip_intent.iteration_round}: " + ", ".join(changes))
+    ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
+    console.print(
+        f"[green]Updated intent for Round {trip_intent.iteration_round}:[/green] {', '.join(changes)}"
+    )
+    run_phase1(trip_id=trip_id, top_k=top_k, skip_osm=skip_osm, force_reparse=False)
+
+
+@app.command()
 def rescore(
     trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
     top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
@@ -160,7 +223,7 @@ def _run_steps_4_and_5(
     scored = reward_engine.score_all(discovery.corridors, evaluated_pois, trip_intent)
     ws.save_list(TripWorkspace.STAGE_SCORED_PATHS, scored)
 
-    console.print(f"[cyan]Step 5:[/cyan] Packing days & selecting top {top_k} feasible paths ...")
+    console.print(f"[cyan]Step 5:[/cyan] Packing days (route-ordered + basecamp hubs) & selecting top {top_k} feasible paths ...")
     feasible = FeasibilitySolver(reward_engine).solve_all(
         corridors=discovery.corridors,
         scored_paths=scored,
@@ -177,7 +240,7 @@ def _run_steps_4_and_5(
         exports_dir=ws.exports_dir,
     )
 
-    table = Table(title=f"Phase 1 Proposals — {trip_intent.trip_id}")
+    table = Table(title=f"Phase 1 Proposals — {trip_intent.trip_id} (Round {trip_intent.iteration_round})")
     table.add_column("Rank", justify="center")
     table.add_column("Phase 2", justify="center")
     table.add_column("Path")
@@ -199,6 +262,13 @@ def _run_steps_4_and_5(
             f"{fp.best_reward:.1f}",
         )
     console.print(table)
+
+    underfilled = [fp for fp in feasible if fp.selected_for_phase2 and fp.is_underfilled]
+    if underfilled:
+        console.print("[yellow]Notice: Some selected paths are shorter than your preferred duration:[/yellow]")
+        for sug in underfilled[0].refinement_suggestions:
+            console.print(f"  - {sug}")
+
     console.print(f"[green]Map exported:[/green] {map_path}")
     console.print(f"[green]Summary exported:[/green] {md_path}")
 

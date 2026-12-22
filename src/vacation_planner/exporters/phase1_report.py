@@ -149,11 +149,21 @@ def render_phase1_markdown(
         )
         for day in fp.days:
             stop_names = ", ".join(f"{s.name} ({s.visit_hours}h)" for s in day.stops) or "Transit"
-            stretch = " *(stretch day)*" if day.is_stretch_day else ""
+            tags: list[str] = []
+            if day.is_stretch_day:
+                tags.append("stretch day")
+            if day.basecamp_hub:
+                tags.append(f"basecamp: {day.basecamp_hub}")
+            tag_str = f" *({'; '.join(tags)})*" if tags else ""
             lines.append(
-                f"- **Day {day.day_number}** ({day.start_time}–{day.end_time}{stretch}): "
+                f"- **Day {day.day_number}** ({day.start_time}–{day.end_time}{tag_str}): "
                 f"Drive {day.drive_hours}h, Visit {day.visit_hours}h — {stop_names} → Overnight: {day.overnight_label}"
             )
+        if fp.is_underfilled and fp.refinement_suggestions:
+            lines.append("")
+            lines.append("> **Under-Filled Trip Suggestions (Next Refinement Round):**")
+            for sug in fp.refinement_suggestions:
+                lines.append(f"> - {sug}")
         lines.append("")
 
     if intent.unparsed_hints:

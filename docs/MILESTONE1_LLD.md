@@ -281,21 +281,12 @@ Protocol with two free implementations:
 1. **`OSRMProvider` (Default, Zero-Login):** Uses public OSRM (`https://router.project-osrm.org`) or local Docker OSRM (`OSRM_BASE_URL` env var) for `/route/v1/driving/` (polylines + duration/distance) and `/table/v1/driving/` (NxN drive-time matrix in a single call!).
 2. **`GeoapifyProvider` (Optional, Google-Login Free Tier — 3,000 req/day):** Activated automatically if `GEOAPIFY_API_KEY` is set in `.env`.
 
-#### 2B. Diverse Loop Generation Algorithm (`engines/corridors.py`)
-To avoid returning only a single direct out-and-back route:
-1. Compute the **geographic bounding ellipse** containing `origin` and all `mandatory_anchors`, expanded by a configurable `corridor_buffer_miles` (default `150 mi`).
-2. Load a curated + API-fetched set of **regional "magnet" hubs/parks** inside the ellipse:
-   - All National Parks & major National Monuments from NPS API (or bundled static fallback JSON of all 63 US National Parks if `NPS_API_KEY` is not configured!).
-   - All user `preferred_places`.
-3. Order `mandatory_anchors` into a base loop (`Origin → Anchor A → Anchor B → Origin`) and also test the reverse orientation (`Origin → Anchor B → Anchor A → Origin`).
-4. Generate **up to 12 candidate loop paths** (`max_candidate_paths = 12`, configurable) by pairing diverse outbound/return intermediate magnet waypoints and testing both loop orientations plus distinct side-stop combinations (e.g., for Bothell → RMNP + Arches):
-   - *Direct Fast variants:* Shortest road loops via Boise/SLC ↔ Arches ↔ RMNP ↔ Wyoming/Idaho.
-   - *Northern Parks variants:* Outbound/return via Yellowstone, Grand Teton, or Glacier extensions.
-   - *Southern Utah & Idaho variants:* Adding Canyonlands, Dead Horse Point, Dinosaur NM, Craters of the Moon, or Shoshone Falls.
-   - *Culture & Architecture Mix variants:* Anchoring major museum/architecture hubs (Salt Lake City, Denver, Boise) alongside the parks.
-   - **Overlap & Feasibility Pre-Filter:** Allow up to **`75%` POI overlap** (Jaccard similarity `|A ∩ B| / |A ∪ B| <= 0.75`) between any two candidate paths so strong corridors can be compared with different stop combinations; deduplicate only if POI overlap exceeds `75%` or raw driving time alone exceeds `max_days * max_daily_hours * 0.75`.
-5. For each surviving loop corridor, query **OSM Overpass API** + **NPS API** + **Wikipedia geosearch** along sampled corridor points (every ~50 miles, `25-mile` search radius) for POIs matching `intent.interests` (`national_park`, `state_park`, `natural_wonder`, `museum`, `architecture`).
-6. Deduplicate POIs within `1 km` with fuzzy name matching, cap per-corridor raw candidates to the top ~35 POIs (ranked by Wikipedia pageviews/links + NPS designation + `preferred_places` match) to stay well within free LLM limits.
+#### 2B. Route-First Corridor & Multi-Category POI Discovery (`engines/corridors.py`, `tools/regions.py`)
+Instead of using an as-the-crow-flies geodesic circle around a midpoint:
+1. **Query Real Highway Directions First:** Call `routing.route_alternatives(...)` (OSRM `alternatives=3` / Geoapify) between `origin` and `mandatory_anchors` in both CW and CCW orientations so major highway alternatives (e.g., northern I-90/Yellowstone vs. southern I-84/SLC) are captured naturally.
+2. **Dynamic US & Canada Region Detection (`tools/regions.py`):** Detect which of the **50 US states (+ DC) and 13 Canadian provinces/territories** intersect the routed road polylines—no hard-coded state lists.
+3. **Multi-Category & City-Anchor Discovery:** Query **NPS API** (for detected US states), **OSM Overpass API** (explicitly querying State/Provincial Parks like *Valley of Fire*, Natural Wonders, Museums, and Architecture), and **Wikipedia Geosearch** both around **every anchor hub** (so city anchors like *Moab* or *Denver* automatically discover surrounding parks) and along sampled points of the routed highways.
+4. **Generate Up to 12 Candidate Paths (`<= 75%` POI Overlap):** Build candidate loops from the highway alternatives, single-magnet detours, and paired outbound/return magnets. Project every POI onto its **cumulative road-mile marker** (`poi_route_order_miles`) along the directional polyline so stops follow true travel order. Deduplicate only if POI Jaccard overlap exceeds `75%` or raw driving exceeds `max_days * max_daily_hours * 0.78`.
 
 #### 2C. Historical Weather Profiler (`tools/weather.py`)
 **API:** Open-Meteo Historical Weather API (`https://archive-api.open-meteo.com/v1/archive`) — **free, zero login, zero API key**.
@@ -333,13 +324,10 @@ class WeatherWindowStats(BaseModel):
 **Input:** Deduplicated `RawPOI` list across all candidate corridors + `TripIntent` (`unparsed_hints`, `passes_held`, `preferred_places`) + `POIWeatherProfile`.  
 **Output:** `03_evaluated_pois.json` (`list[EvaluatedPOI]`).
 
-**Batching Strategy (Free-Model Friendly):**
+**Batching & Prompt Rubric Strategy (Free-Model Friendly):**
 - Group POIs into batches of **12 POIs per LLM call** (so ~45 unique POIs across all corridors = **only 4 LLM calls total**!).
-- Each batch prompt includes:
-  - POI name, category, state, NPS description / Wikipedia extract (truncated to ~250 chars), opening hours (if known), raw entry fee, and Early/Mid/Late August weather summary.
-  - `intent.unparsed_hints` and `intent.interests`.
-- Expected JSON output per POI:
-  - `wow_score` (`1.0–10.0`), `wow_rationale` (1 sentence), `recommended_duration_hrs` (`0.5–12.0`), `best_time_of_day` (`morning | afternoon | any`), `estimated_entry_fee_usd`, `requires_advance_ticket`, `novelty_tag`.
+- Every field on `_SinglePOIEval` includes an explicit Pydantic `Field(description=...)`, and both `poi_evaluator.md` and the user prompt supply an explicit **1.0–10.0 Wow Score Rubric**, field semantics, and a **few-shot JSON example** (e.g., *Valley of Fire State Park*) so free models score consistently.
+- Each batch prompt includes POI metadata, `intent.unparsed_hints`, `intent.interests`, and Early/Mid/Late historical weather stats.
 - **Deterministic Post-Processing (Passes & Fees):**
   - If `poi.covered_by_nps_pass` and `intent.passes_held.america_the_beautiful == True` → `effective_fee_usd = 0.0` (while keeping `list_entry_fee_usd` for transparency).
   - If `poi.category == "state_park"` and `poi.state_code in intent.passes_held.state_park_passes` → `effective_fee_usd = 0.0`.
@@ -368,21 +356,14 @@ For each candidate loop $P$ and each weather sub-window $W \in \{\text{early\_au
 **Input:** `01_intent.json`, `04_scored_paths.json`, OSRM/Geoapify leg drive-time matrix.  
 **Output:** `05_feasible_paths.json` (`list[FeasiblePath]`).
 
-**Algorithm (Greedy + Optional POI Pruning to Fit `max_days`):**
-1. Start with ordered stops along loop $P$ (mandatory anchors locked; optional POIs ordered along the corridor polyline).
-2. Simulate day-by-day packing starting Day 1 at `08:00`:
-   - For each next stop $j$ with `drive_hrs` from current position and `visit_hrs`:
-     - Check daily limits:
-       - `day_drive_hrs + drive_hrs <= max_daily_hours` (`12.0h`).
-       - `day_active_hrs + drive_hrs + visit_hrs <= current_day_limit` (`12.0h`, or `14.0h` if `stretch_days_used < max_stretch_days` and needed to reach a mandatory anchor or good overnight town).
-       - `projected_finish_time <= 22:00` (`latest_hotel_arrival`).
-       - Respect POI opening hours if known (if arriving after close, close out the day at nearest overnight town and visit at opening next morning).
-     - If stop $j$ fits, add it to the current day and append interpolated `(timestamp, lat, lon)` waypoints along the driving polyline (every 30 minutes) into `day.trajectory` — **this powers Step 8 meal-time restaurant lookup in Milestone 2**.
-     - If a single driving leg exceeds `max_daily_hours`, split the leg at an intermediate highway town (`<= 9.0h` preferred).
-3. **If total packed days > `intent.date_window.max_days`:**
-   - Iteratively drop the lowest `poi_value / (visit_hrs + detour_drive_hrs)` **non-mandatory** POI and re-pack until `total_days <= max_days` (or mark path `infeasible` if even mandatory anchors alone exceed `max_days`).
-4. **Top-K Phase Pruning (Default `K = 3`):**
-   - Among all feasible paths (up to 12 candidates), sort descending by `Reward(P, best_weather_window)`, eliminate the bottom paths, and mark the **top `K` (default `3`, configurable via `--top-k` / `top_k_paths`)** paths with `selected_for_phase2 = True` (keeping all feasible paths in `05_feasible_paths.json` for transparency and HITL review).
+**Algorithm (Route-Ordered Packing + Basecamp Hubs + Pruning + Underfill Diagnostics):**
+1. **Route-Order Sequencing:** Order stops strictly by `corridor.poi_route_order_miles` (cumulative road miles along the routed loop).
+2. **Basecamp / Hub-and-Spoke Clustering (`group_into_basecamp_clusters`):** Group consecutive POIs within `45 miles` of each other (e.g., Moab area: Arches NP + Canyonlands NP + Dead Horse Point SP) into a single multi-night `basecamp_hub`. When consecutive stops span multiple days inside a cluster, the solver accounts for returning to the same basecamp hotel (`hub -> POI -> hub`) instead of changing hotels every night.
+3. **Daily Limits & Trajectory:** Enforces `day_drive_hrs <= 12.0h` (prefer `< 9.0h`), `active_hours <= 12.0h` (up to `14.0h` on at most `2` stretch days), `arrival <= 22:00`, and records interpolated `(timestamp, lat, lon)` waypoints for Step 8 meal-time restaurant discovery.
+4. **Overflow Pruning & Underfill Detection (Multi-Round Refinement):**
+   - If `total_days > max_days`, iteratively drop the lowest value-density non-mandatory POI until `total_days <= max_days`.
+   - If `total_days < preferred_days - 1`, set `is_underfilled = True` and populate `refinement_suggestions` prompting the user to run a subsequent round (`vplan refine`) with a wider corridor search radius, an added detour destination, or a shorter vacation duration.
+5. **Top-K Phase Pruning (Default `K = 3`):** Sort feasible paths descending by `Reward(P, best_weather_window)`, eliminate bottom paths, and mark the **top `K` (default `3`)** paths with `selected_for_phase2 = True`.
 
 ---
 
@@ -395,11 +376,13 @@ uv run vplan init --trip-id mytrip --intent mytrip_intent.md
 # 2. Run Phase 1 end-to-end (Steps 1-5 + HTML map + Markdown report)
 uv run vplan run-phase1 --trip-id mytrip
 
-# 3. HITL Loop 1: After editing user_override in 03_evaluated_pois.json or weights in 01_intent.json,
-#    re-run Steps 4-5 offline (zero LLM calls, <2 seconds)
+# 3. HITL Loop 1: Re-run Steps 4-5 offline after editing overrides/weights (zero LLM calls)
 uv run vplan rescore --trip-id mytrip --top-k 3
 
-# 4. Inspect cumulative OpenRouter spend & model fallback stats
+# 4. Subsequent Refinement Round (e.g., if trip is under-filled: widen radius, add detour, or shorten days)
+uv run vplan refine --trip-id mytrip --radius-miles 100 --add-preferred "Yellowstone National Park"
+
+# 5. Inspect cumulative OpenRouter spend & model fallback stats
 uv run vplan spend --trip-id mytrip
 ```
 
@@ -411,8 +394,8 @@ Before declaring Milestone 1 complete, all unit tests must pass offline (using `
 
 | Test Suite | What It Verifies |
 | :--- | :--- |
-| `test_llm_router.py` | (1) Tier 1 paid model executes while under `max_budget_usd` and stops the instant cumulative spend hits the cap; (2) Seamless fallback to Tier 2 `primary_free_model`; (3) On `429` from Tier 2, queries `/api/v1/models` and falls back to Tier 3 dynamic free model; (4) Cooldown circuit-breaker skips rate-limited models; (5) JSON fence stripping & 1-turn Pydantic repair works; (6) Cache hit bypasses network and logs $0 spend. |
-| `test_weather.py` | (1) Open-Meteo 5-year daily archive aggregates accurately into Early/Mid/Late August stats; (2) Outdoor desert park penalized for `>= 95°F` heat while indoor museum stays `>= 0.90`. |
-| `test_reward.py` | (1) Exact reward formula matches `(wow * duration * novelty * pref_boost * weather) - drive_hrs`; (2) `passes_held` zeroes NPS/state park fees; (3) `user_override` takes precedence and survives re-merges. |
-| `test_feasibility.py` | (1) Never exceeds `12h` normal / `14h` on max `2` stretch days; (2) Never arrives at hotel after `22:00`; (3) Prunes lowest-value non-mandatory POIs to fit `max_days`; (4) Produces valid `(timestamp, lat, lon)` trajectory points; (5) Enforces `<= 75%` POI overlap across up to 12 candidate paths and eliminates bottom paths to select top `K` (default `3`) feasible paths. |
-| **End-to-End Dry Run** | Run `vplan run-phase1` on your real **August 2026 Bothell → RMNP + Arches** intent and inspect `exports/phase1_loops.html` and `exports/phase1_summary.md`. |
+| `test_llm_router.py` | (1) Tier 1 paid model executes while under `max_budget_usd` and stops at the cap; (2) Fallback to Tier 2 `primary_free_model`; (3) On `429`, discovers Tier 3 dynamic free model via `/api/v1/models`; (4) Cooldown circuit-breaker; (5) JSON fence stripping & 1-turn Pydantic repair; (6) SQLite cache hit. |
+| `test_weather.py` | (1) Open-Meteo 5-year archive aggregates into Early/Mid/Late sub-windows; (2) Outdoor desert heat penalty vs. indoor museum immunity. |
+| `test_reward.py` | (1) Exact reward formula; (2) `passes_held` zeroes NPS/state park fees; (3) `user_override` precedence. |
+| `test_corridors_and_regions.py` | (1) Generic US & Canada region detection (no hard-coded Western states); (2) State park (e.g., Valley of Fire) & multi-category OSM/Wikipedia classification; (3) `_SinglePOIEval` field descriptions and wow-score rubric prompt. |
+| `test_feasibility.py` | (1) `12h/14h` & `22:00` limits; (2) Non-mandatory POI pruning; (3) `<= 75%` overlap & top-`K=3` pruning; (4) Route-mile ordering, Basecamp hub-and-spoke clustering, and under-filled vacation `refinement_suggestions`. |

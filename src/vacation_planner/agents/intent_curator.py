@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from vacation_planner.llm.router import OpenRouterGateway
 from vacation_planner.models.advice import AnchorActivity, ConditionalRule, CuratedIntent
+from vacation_planner.models.common import GroupProfile
 from vacation_planner.tools.geocoding import NominatimGeocoder
 from vacation_planner.tools.nps import NPSClient
 
@@ -21,7 +22,7 @@ class _CuratedIntentLLMOutput(BaseModel):
     )
     conditional_rules: list[ConditionalRule] = Field(
         default_factory=list,
-        description="Conditional instructions such as 'look for attraction X if passing through Y'.",
+        description="Conditional instructions such as 'look for attraction of type X if passing through Y'.",
     )
     anchor_activities: list[AnchorActivity] = Field(
         default_factory=list,
@@ -30,6 +31,10 @@ class _CuratedIntentLLMOutput(BaseModel):
     avoid_places: list[str] = Field(
         default_factory=list,
         description="Places or attractions the user explicitly wants to avoid or skip.",
+    )
+    group_profile: GroupProfile = Field(
+        default_factory=GroupProfile,
+        description="Traveler count, vehicles, open-ended accommodation guidance, hike/mobility caps, and rest cadence.",
     )
     city_basecamp_hints: list[str] = Field(
         default_factory=list,
@@ -95,10 +100,43 @@ class IntentCuratorAgent:
                 f"{previous.paraphrased_intent_markdown}"
             )
 
+        example_template = {
+            "paraphrased_intent_markdown": "# Curated Trip Intent\n- Dates & Duration: ...\n- Origin & Anchors: ...",
+            "conditional_rules": [
+                {
+                    "condition_place": "City or corridor name",
+                    "target_attraction": "Attraction name",
+                    "action": "include_if_passing_through",
+                    "notes": "optional note",
+                }
+            ],
+            "anchor_activities": [
+                {
+                    "anchor_name": "Parent park or city",
+                    "activity_name": "Specific hike or activity",
+                    "est_duration_hrs": 3.0,
+                    "notes": "optional note",
+                }
+            ],
+            "avoid_places": ["Place to skip"],
+            "group_profile": {
+                "total_travelers": None,
+                "num_vehicles": 1,
+                "accommodation_guidance": "All travelers must be accommodated; room configuration decided in booking phase.",
+                "max_hike_difficulty": None,
+                "max_elevation_gain_ft": None,
+                "rest_stop_every_hours": None,
+                "rest_stop_minutes": 15,
+            },
+            "city_basecamp_hints": ["Stay in nearby city X to cover multiple POIs"],
+            "ambiguities_and_questions": ["Short clarifying question?"],
+        }
+
         user_prompt = (
             f"Curate and paraphrase the user's vacation intent (Version {next_version}).\n"
-            f"Return JSON matching this exact schema:\n"
-            f"{json.dumps(_CuratedIntentLLMOutput.model_json_schema(), indent=2)}\n\n"
+            f"Return ONLY a single populated JSON object matching this exact key structure "
+            f"(use empty lists [] if a section has no items; do NOT output a JSON Schema or $defs):\n"
+            f"{json.dumps(example_template, indent=2)}\n\n"
             f"ORIGINAL RAW INTENT:\n{raw_intent_text}"
             f"{prev_block}"
             f"{addendum_block}"
@@ -110,7 +148,6 @@ class IntentCuratorAgent:
             user_prompt=user_prompt,
             response_model=_CuratedIntentLLMOutput,
             trip_id=trip_id,
-            max_tokens=2200,
         )
 
         # Deterministically geocode conditional rules so Phase 1 can test corridor proximity
@@ -131,6 +168,7 @@ class IntentCuratorAgent:
             conditional_rules=resolved_rules,
             anchor_activities=llm_out.anchor_activities,
             avoid_places=llm_out.avoid_places,
+            group_profile=llm_out.group_profile,
             city_basecamp_hints=llm_out.city_basecamp_hints,
             ambiguities_and_questions=llm_out.ambiguities_and_questions,
         )

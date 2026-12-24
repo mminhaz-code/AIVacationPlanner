@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +22,7 @@ from vacation_planner.engines.feasibility import FeasibilitySolver
 from vacation_planner.engines.reward import RewardEngine
 from vacation_planner.exporters.phase1_report import export_phase1_artifacts
 from vacation_planner.llm.router import OpenRouterGateway
+from vacation_planner.logging_setup import setup_logging
 from vacation_planner.models.advice import CuratedIntent, PhaseAdvice
 from vacation_planner.models.intent import PlaceTarget, TripIntent
 from vacation_planner.models.path import CorridorDiscoveryOutput
@@ -38,6 +41,22 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+logger = logging.getLogger("vacation_planner.cli")
+
+
+@app.callback()
+def _init_logging() -> None:
+    """Initialize rotating file logging (cache/planner.log) and exception hook for every CLI invocation."""
+    settings = load_settings()
+    log_path = setup_logging(settings.cache_db_path.parent / "planner.log")
+    orig_hook = sys.excepthook
+
+    def _log_unhandled(exc_type, exc_value, exc_tb):
+        logger.critical("Unhandled CLI exception", exc_info=(exc_type, exc_value, exc_tb))
+        console.print(f"[dim]Detailed API & error log written to: {log_path}[/dim]")
+        orig_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _log_unhandled
 
 
 def _build_routing(settings, store: SQLiteStore) -> RoutingProvider:

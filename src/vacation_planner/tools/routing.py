@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 from geopy.distance import geodesic
+
+logger = logging.getLogger(__name__)
 
 from vacation_planner.models.common import GeoPoint
 from vacation_planner.storage.sqlite_store import SQLiteStore
@@ -95,6 +98,7 @@ class OSRMProvider:
             ]
 
         try:
+            logger.info("API GET %s/route/v1/driving | waypoints=%d | alt=%d", self.base_url, len(waypoints), max_alternatives)
             resp = self._http.get(
                 f"{self.base_url}/route/v1/driving/{coord_str}",
                 params={
@@ -103,6 +107,7 @@ class OSRMProvider:
                     "alternatives": str(max_alternatives) if max_alternatives > 1 else "false",
                 },
             )
+            logger.info("API RESP OSRM route | status=%d", resp.status_code)
             resp.raise_for_status()
             data = resp.json()
             routes = data.get("routes") or []
@@ -131,7 +136,8 @@ class OSRMProvider:
                 ttl_seconds=self.TTL_SECONDS,
             )
             return results
-        except Exception:
+        except Exception as exc:
+            logger.warning("OSRM route failed (%s); falling back to haversine estimate", exc)
             return [_haversine_fallback_route(waypoints)]
 
     def route(self, waypoints: list[GeoPoint]) -> RouteResult:

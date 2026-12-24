@@ -9,7 +9,9 @@ from geopy.distance import geodesic
 from vacation_planner.engines.reward import RewardEngine
 from vacation_planner.models.common import GeoPoint
 from vacation_planner.models.intent import TripIntent
+from vacation_planner.models.common import GroupProfile
 from vacation_planner.models.path import (
+    BackupOption,
     CorridorLoop,
     DayPlan,
     DayStop,
@@ -18,6 +20,10 @@ from vacation_planner.models.path import (
     TrajectoryPoint,
 )
 from vacation_planner.models.poi import EvaluatedPOI
+
+HEAT_BACKUP_THRESHOLD_F = 95.0
+STORM_BACKUP_PCT_THRESHOLD = 0.25
+INDOOR_BACKUP_CATEGORIES = {"museum", "architecture", "visitor_center", "cultural", "conditional_attraction"}
 
 DEFAULT_MAX_POI_TO_HOTEL_DRIVE_MINUTES = 90.0
 
@@ -111,6 +117,96 @@ def group_into_basecamp_clusters(
     return clusters
 
 
+def compute_rest_stop_hours(drive_hours: float, group_profile: GroupProfile | None) -> float:
+    """Compute scheduled driving rest-stop overhead in hours from GroupProfile cadence."""
+    if group_profile is None or not group_profile.rest_stop_every_hours:
+        return 0.0
+    cadence = group_profile.rest_stop_every_hours
+    if drive_hours <= cadence:
+        return 0.0
+    num_stops = int(math.floor((drive_hours - 0.01) / cadence))
+    if num_stops <= 0:
+        return 0.0
+    return round((num_stops * group_profile.rest_stop_minutes) / 60.0, 2)
+
+
+def _day_weather_trigger_reason(
+    day: DayPlan,
+    pois_by_id: dict[str, EvaluatedPOI],
+    best_window: str,
+) -> str | None:
+    """Return a concise Plan B trigger reason if any stop on `day` has extreme heat or storm risk."""
+    reasons: list[str] = []
+    for stop in day.stops:
+        poi = pois_by_id.get(stop.poi_id)
+        if poi is None:
+            continue
+        if poi.weather_profile and best_window in poi.weather_profile.windows:
+            st = poi.weather_profile.windows[best_window]
+            if st.avg_high_f >= HEAT_BACKUP_THRESHOLD_F:
+                r = f"heat (~{st.avg_high_f:.0f}F)"
+                if r not in reasons:
+                    reasons.append(r)
+            if st.pct_thunderstorm_days >= STORM_BACKUP_PCT_THRESHOLD:
+                r = f"thunderstorm risk ({int(st.pct_thunderstorm_days * 100)}%)"
+                if r not in reasons:
+                    reasons.append(r)
+        adv = (poi.weather_advisory or "").lower()
+        if not reasons and any(kw in adv for kw in ("storm", "thunder", "monsoon", "lightning")):
+            reasons.append("afternoon storm risk")
+        elif not reasons and any(kw in adv for kw in ("extreme heat", "very hot", "heat")):
+            reasons.append("heat risk")
+    return ", ".join(reasons) if reasons else None
+
+
+def attach_weather_backups(
+    *,
+    days: list[DayPlan],
+    included_poi_ids: set[str],
+    pois_by_id: dict[str, EvaluatedPOI],
+    max_drive_minutes: float,
+    best_window: str,
+    max_backups_per_day: int = 2,
+) -> None:
+    """Attach up to 1-2 unused indoor/scenic POIs near overnight/basecamp for heat or storm days."""
+    max_radius_mi = drive_minutes_to_cluster_radius_miles(max_drive_minutes)
+    backup_pool = [
+        p
+        for pid, p in pois_by_id.items()
+        if pid not in included_poi_ids and not p.is_excluded()
+    ]
+    if not backup_pool:
+        return
+
+    for day in days:
+        if not day.stops:
+            continue
+        trigger = _day_weather_trigger_reason(day, pois_by_id, best_window)
+        if not trigger:
+            continue
+        anchor_geo = day.overnight_geo
+        scored_candidates: list[tuple[bool, float, float, EvaluatedPOI]] = []
+        for cand in backup_pool:
+            dist_mi = geodesic((anchor_geo.lat, anchor_geo.lon), (cand.geo.lat, cand.geo.lon)).miles
+            if dist_mi > max_radius_mi:
+                continue
+            is_indoor = cand.category.lower() in INDOOR_BACKUP_CATEGORIES
+            scored_candidates.append((is_indoor, cand.effective_wow(), -dist_mi, cand))
+
+        scored_candidates.sort(reverse=True)
+        day.weather_backups = [
+            BackupOption(
+                poi_id=cand.poi_id,
+                name=cand.name,
+                category=cand.category,
+                drive_minutes_from_basecamp=round(((-neg_dist) * 1.22 / 50.0) * 60.0, 0),
+                est_duration_hrs=min(3.0, round(cand.effective_duration(), 1)),
+                trigger_reason=trigger,
+            )
+            for _, _, neg_dist, cand in scored_candidates[:max_backups_per_day]
+        ]
+
+
 class FeasibilitySolver:
     """
     Packs route-ordered POIs into days respecting:
@@ -186,13 +282,15 @@ class FeasibilitySolver:
         ) -> None:
             nonlocal cur_day_num, cur_time, cur_drive, cur_visit, cur_stops, cur_traj
             nonlocal stretch_used, cur_basecamp_hub, cur_is_hub_trip
-            active = round(cur_drive + cur_visit, 2)
+            rest_hrs = compute_rest_stop_hours(cur_drive, intent.group_profile)
+            active = round(cur_drive + cur_visit + rest_hrs, 2)
+            end_hr = min(cur_time + rest_hrs, latest_arrival_hr)
             is_stretch = active > std_limit
             if is_stretch:
                 stretch_used += 1
             cur_traj.append(
                 TrajectoryPoint(
-                    time_str=_format_hhmm(min(cur_time, latest_arrival_hr)),
+                    time_str=_format_hhmm(end_hr),
                     lat=overnight_geo.lat,
                     lon=overnight_geo.lon,
                     activity="overnight",
@@ -202,10 +300,11 @@ class FeasibilitySolver:
                 DayPlan(
                     day_number=cur_day_num,
                     start_time=_format_hhmm(day_start_hr),
-                    end_time=_format_hhmm(min(cur_time, latest_arrival_hr)),
+                    end_time=_format_hhmm(end_hr),
                     drive_hours=round(cur_drive, 2),
                     visit_hours=round(cur_visit, 2),
                     active_hours=active,
+                    rest_stop_hours=rest_hrs,
                     is_stretch_day=is_stretch,
                     basecamp_hub=basecamp_hub or cur_basecamp_hub,
                     is_hub_day_trip=is_hub_trip or cur_is_hub_trip,
@@ -495,6 +594,14 @@ class FeasibilitySolver:
             update={"poi_ids": [p.poi_id for p in ordered_pois], "baseline_drive_hours": total_drive}
         )
         final_scored = self.reward_engine.score_path(temp_corridor, pois_by_id, intent)
+
+        attach_weather_backups(
+            days=days,
+            included_poi_ids={p.poi_id for p in ordered_pois},
+            pois_by_id=pois_by_id,
+            max_drive_minutes=intent.driving_limits.max_poi_to_hotel_drive_minutes,
+            best_window=final_scored.best_weather_window,
+        )
 
         return FeasiblePath(
             path_id=corridor.path_id,

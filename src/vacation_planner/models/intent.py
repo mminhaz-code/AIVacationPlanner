@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from pydantic import BaseModel, Field
 
 from vacation_planner.models.advice import AnchorActivity, ConditionalRule
-from vacation_planner.models.common import GeoPoint, SubWindow
+from vacation_planner.models.common import GeoPoint, GroupProfile, SubWindow
 
 
 class PassesHeld(BaseModel):
@@ -126,6 +126,7 @@ class TripIntent(BaseModel):
         ]
     )
     driving_limits: DrivingLimits = Field(default_factory=DrivingLimits)
+    group_profile: GroupProfile = Field(default_factory=GroupProfile)
     dietary: DietaryPreferences = Field(default_factory=DietaryPreferences)
     lodging_preferences: LodgingPreferences = Field(default_factory=LodgingPreferences)
     unparsed_hints: list[str] = Field(default_factory=list)

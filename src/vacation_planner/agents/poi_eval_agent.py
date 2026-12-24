@@ -128,9 +128,15 @@ class POIEvaluatorAgent:
             + (f" (~{a.est_duration_hrs}h)" if a.est_duration_hrs else "")
             for a in intent.anchor_activities
         ]
+        gp = intent.group_profile
+        mobility_note = (
+            f"max_hike_difficulty={gp.max_hike_difficulty or 'unspecified'}, "
+            f"max_elevation_gain_ft={gp.max_elevation_gain_ft if gp.max_elevation_gain_ft is not None else 'unspecified'}"
+        )
         return (
             "Evaluate EVERY POI below for a budget-conscious extended family road trip.\n"
             f"- Traveler interests: {intent.interests}\n"
+            f"- Group mobility/hike limits (penalize strenuous-only stops or shorten to viewpoints if capped): {mobility_note}\n"
             f"- Specific anchor activities/hikes requested (ensure estimated_visit_hours covers these!): {activities_summary}\n"
             f"- Traveler soft hints (factor these into wow_score and duration): {intent.unparsed_hints}\n"
             "- Score wow_score on 1.0-10.0: 9-10 = iconic bucket-list park/wonder, "

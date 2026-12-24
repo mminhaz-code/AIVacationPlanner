@@ -23,7 +23,9 @@ class LLMSettings(BaseModel):
     )
     cooldown_seconds: int = Field(default=300, ge=10)
     max_rpm: int = Field(default=12, ge=1)
-    timeout_seconds: int = Field(default=60, ge=5)
+    timeout_seconds: int = Field(default=120, ge=5)
+    max_output_tokens: int = Field(default=8192, ge=512)
+    reasoning_effort: str | None = "medium"
     max_repair_attempts: int = Field(default=1, ge=0, le=3)
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from vacation_planner.models.common import GeoPoint
+from vacation_planner.models.common import GeoPoint, GroupProfile
 
 
 class ConditionalRule(BaseModel):
@@ -47,6 +47,10 @@ class CuratedIntent(BaseModel):
     conditional_rules: list[ConditionalRule] = Field(default_factory=list)
     anchor_activities: list[AnchorActivity] = Field(default_factory=list)
     avoid_places: list[str] = Field(default_factory=list)
+    group_profile: GroupProfile = Field(
+        default_factory=GroupProfile,
+        description="Group size, vehicle count, mobility/hike caps, rest cadence, and unstructured accommodation guidance.",
+    )
     city_basecamp_hints: list[str] = Field(
         default_factory=list,
         description="Hints about staying in nearby cities/hubs covering multiple POIs.",

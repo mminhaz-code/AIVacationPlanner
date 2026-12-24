@@ -6,7 +6,7 @@ from vacation_planner.models.advice import (
     CuratedIntent,
     PhaseAdvice,
 )
-from vacation_planner.models.common import GeoPoint, SubWindow, UserOverride
+from vacation_planner.models.common import GeoPoint, GroupProfile, SubWindow, UserOverride
 from vacation_planner.models.intent import (
     DateWindow,
     DietaryPreferences,
@@ -19,6 +19,7 @@ from vacation_planner.models.intent import (
     VehicleConfig,
 )
 from vacation_planner.models.path import (
+    BackupOption,
     CorridorDiscoveryOutput,
     CorridorLoop,
     DayPlan,
@@ -32,6 +33,7 @@ from vacation_planner.models.weather import POIWeatherProfile, WeatherWindowStat
 
 __all__ = [
     "AnchorActivity",
+    "BackupOption",
     "ConditionalRule",
     "CorridorDiscoveryOutput",
     "CorridorLoop",
@@ -44,6 +46,7 @@ __all__ = [
     "EvaluatedPOI",
     "FeasiblePath",
     "GeoPoint",
+    "GroupProfile",
     "LodgingPreferences",
     "POIWeatherProfile",
     "PassesHeld",

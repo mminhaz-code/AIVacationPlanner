@@ -5,7 +5,9 @@ llm:
   max_budget_usd: 0.0
 
   # Tier 2 (Required): Your chosen primary free model on OpenRouter.
-  primary_free_model: "meta-llama/llama-3.3-70b-instruct:free"
+  # primary_free_model: "meta-llama/llama-3.3-70b-instruct:free"
+  primary_free_model: "nvidia/nemotron-3.5-lightning:free"
+  # primary_free_model: "nvidia/nemotron-3.5-super-vl:free"
 
   # Tier 3 (Automatic): If Tier 1 & Tier 2 hit quota/429/503, query OpenRouter's
   # /api/v1/models catalog and pick any available :free model automatically.
@@ -22,7 +24,9 @@ llm:
 
   # Throttling & reliability
   max_rpm: 12
-  timeout_seconds: 60
+  timeout_seconds: 120
+  max_output_tokens: 8192
+  reasoning_effort: "medium"
   max_repair_attempts: 1
 
 phase1:

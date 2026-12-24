@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from vacation_planner.llm.router import OpenRouterGateway
 from vacation_planner.models.advice import AnchorActivity, ConditionalRule, CuratedIntent
+from vacation_planner.models.common import GroupProfile
 from vacation_planner.models.intent import (
     DateWindow,
     DietaryPreferences,
@@ -50,6 +51,7 @@ class _ParsedIntentLLMOutput(BaseModel):
         ]
     )
     driving_limits: DrivingLimits = Field(default_factory=DrivingLimits)
+    group_profile: GroupProfile = Field(default_factory=GroupProfile)
     dietary: DietaryPreferences = Field(default_factory=DietaryPreferences)
     lodging_preferences: LodgingPreferences = Field(default_factory=LodgingPreferences)
     unparsed_hints: list[str] = Field(default_factory=list)
@@ -160,6 +162,28 @@ class IntentParserAgent:
         if driving_limits.max_poi_to_hotel_drive_minutes == 90.0:
             driving_limits.max_poi_to_hotel_drive_minutes = self.default_max_poi_to_hotel_drive_minutes
 
+        cur_gp = curated.group_profile if curated is not None else GroupProfile()
+        par_gp = parsed.group_profile
+        merged_gp = GroupProfile(
+            total_travelers=par_gp.total_travelers if par_gp.total_travelers is not None else cur_gp.total_travelers,
+            num_vehicles=max(cur_gp.num_vehicles, par_gp.num_vehicles),
+            accommodation_guidance=par_gp.accommodation_guidance or cur_gp.accommodation_guidance,
+            max_hike_difficulty=par_gp.max_hike_difficulty or cur_gp.max_hike_difficulty,
+            max_elevation_gain_ft=(
+                par_gp.max_elevation_gain_ft
+                if par_gp.max_elevation_gain_ft is not None
+                else cur_gp.max_elevation_gain_ft
+            ),
+            rest_stop_every_hours=(
+                par_gp.rest_stop_every_hours
+                if par_gp.rest_stop_every_hours is not None
+                else cur_gp.rest_stop_every_hours
+            ),
+            rest_stop_minutes=(
+                par_gp.rest_stop_minutes if par_gp.rest_stop_every_hours is not None else cur_gp.rest_stop_minutes
+            ),
+        )
+
         return TripIntent(
             trip_id=trip_id,
             raw_intent_text=raw_intent_text,
@@ -174,6 +198,7 @@ class IntentParserAgent:
             passes_held=parsed.passes_held,
             interests=parsed.interests,
             driving_limits=driving_limits,
+            group_profile=merged_gp,
             dietary=parsed.dietary,
             lodging_preferences=parsed.lodging_preferences,
             unparsed_hints=hints,

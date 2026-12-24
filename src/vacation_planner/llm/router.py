@@ -119,6 +119,22 @@ class OpenRouterGateway:
             return model_id.endswith(":free")
         return (p_in == 0.0 and p_out == 0.0) or model_id.endswith(":free")
 
+    _NON_TEXT_MODEL_KEYWORDS = (
+        "embed",
+        "rerank",
+        "lyria",
+        "audio",
+        "music",
+        "tts",
+        "whisper",
+        "image",
+        "flux",
+        "dall-e",
+        "video",
+        "moderation",
+        "guard",
+    )
+
     def _discover_dynamic_free_models(
         self, catalog: list[dict[str, Any]], exclude: set[str]
     ) -> list[str]:
@@ -131,14 +147,18 @@ class OpenRouterGateway:
                 continue
             if not self._is_free_model(entry):
                 continue
-            if "embed" in mid.lower():
+            lower_id = mid.lower()
+            if any(kw in lower_id for kw in self._NON_TEXT_MODEL_KEYWORDS):
+                continue
+            arch = entry.get("architecture") or {}
+            out_mods = arch.get("output_modalities")
+            if isinstance(out_mods, list) and out_mods and "text" not in out_mods:
                 continue
             ctx = int(entry.get("context_length") or 0)
             if ctx < self.settings.dynamic_free_min_context:
                 continue
 
             fam_rank = len(families)
-            lower_id = mid.lower()
             for idx, fam in enumerate(families):
                 if fam in lower_id:
                     fam_rank = idx
@@ -204,12 +224,43 @@ class OpenRouterGateway:
             for dyn_id in self._discover_dynamic_free_models(get_catalog(), exclude=seen):
                 queue.append((dyn_id, "tier3_dynamic_free"))
                 seen.add(dyn_id)
+            if "openrouter/free" not in seen and not self.store.is_model_in_cooldown("openrouter/free"):
+                queue.append(("openrouter/free", "tier3_dynamic_free"))
+                seen.add("openrouter/free")
 
         return queue
 
     # ------------------------------------------------------------------
     # Structured Completion Entry Point
     # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_message_text(payload: dict[str, Any]) -> str:
+        """Extract assistant content from OpenRouter response (never fall back to raw reasoning prose)."""
+        choices = payload.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        return content if isinstance(content, str) else ""
+
+    @staticmethod
+    def _log_response_meta(model_id: str, payload: dict[str, Any]) -> None:
+        choices = payload.get("choices") or []
+        if not choices:
+            logger.warning("API META model=%s | choices=0", model_id)
+            return
+        ch0 = choices[0]
+        msg = ch0.get("message") or {}
+        content = msg.get("content") or ""
+        reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+        logger.info(
+            "API META model=%s | finish_reason=%s | content_len=%d | reasoning_len=%d",
+            model_id,
+            ch0.get("finish_reason"),
+            len(content) if isinstance(content, str) else 0,
+            len(reasoning) if isinstance(reasoning, str) else 0,
+        )
+
     def _call_chat_completion(
         self,
         *,
@@ -228,24 +279,69 @@ class OpenRouterGateway:
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if self.settings.reasoning_effort:
+            body["reasoning"] = {"effort": self.settings.reasoning_effort}
         if use_json_mode:
             body["response_format"] = {"type": "json_object"}
 
+        t0 = time.monotonic()
+        logger.info(
+            "API POST %s/chat/completions | model=%s | max_tokens=%d | effort=%s | json_mode=%s",
+            self.base_url,
+            model_id,
+            max_tokens,
+            self.settings.reasoning_effort,
+            use_json_mode,
+        )
         resp = self._http.post(
             f"{self.base_url}/chat/completions",
             headers=self._headers(),
             json=body,
         )
-        # Some free models reject response_format=json_object with HTTP 400; retry without it
-        if resp.status_code == 400 and use_json_mode:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "API RESP %s/chat/completions | model=%s | status=%d | elapsed_ms=%d",
+            self.base_url,
+            model_id,
+            resp.status_code,
+            elapsed_ms,
+        )
+        if resp.status_code == 400 and (use_json_mode or "reasoning" in body):
+            logger.warning(
+                "Model %s returned HTTP 400 with json_mode/reasoning; retrying with minimal body",
+                model_id,
+            )
             body.pop("response_format", None)
+            body.pop("reasoning", None)
             resp = self._http.post(
                 f"{self.base_url}/chat/completions",
                 headers=self._headers(),
                 json=body,
             )
+            logger.info("API RETRY RESP model=%s | status=%d", model_id, resp.status_code)
         resp.raise_for_status()
-        return resp.json()
+        payload = resp.json()
+        self._log_response_meta(model_id, payload)
+
+        if not self._extract_message_text(payload).strip():
+            retry_cap = max(max_tokens * 2, 16384)
+            logger.warning(
+                "Model %s returned empty content; retrying without response_format with max_tokens=%d",
+                model_id,
+                retry_cap,
+            )
+            body.pop("response_format", None)
+            body["max_tokens"] = retry_cap
+            retry_resp = self._http.post(
+                f"{self.base_url}/chat/completions",
+                headers=self._headers(),
+                json=body,
+            )
+            retry_resp.raise_for_status()
+            payload = retry_resp.json()
+            self._log_response_meta(model_id, payload)
+
+        return payload
 
     def _compute_cost(
         self, model_id: str, tier: str, payload: dict[str, Any]
@@ -278,10 +374,13 @@ class OpenRouterGateway:
         user_prompt: str,
         response_model: type[T],
         trip_id: str | None = None,
-        max_tokens: int = 2500,
+        max_tokens: int | None = None,
         temperature: float = 0.2,
     ) -> T:
         """Execute a cached, schema-validated structured LLM call across the 3-tier router."""
+        effective_max_tokens = (
+            max_tokens if max_tokens is not None else self.settings.max_output_tokens
+        )
         schema_str = json.dumps(response_model.model_json_schema(), sort_keys=True)
         prompt_hash = hashlib.sha256(
             f"{task_name}|{schema_str}|{system_prompt}|{user_prompt}".encode("utf-8")
@@ -300,7 +399,7 @@ class OpenRouterGateway:
 
         est_prompt_tokens = max(100, (len(system_prompt) + len(user_prompt)) // 4)
         candidates = self.resolve_candidate_models(
-            est_prompt_tokens=est_prompt_tokens, max_tokens=max_tokens
+            est_prompt_tokens=est_prompt_tokens, max_tokens=effective_max_tokens
         )
         if not candidates:
             raise LLMError(
@@ -313,16 +412,22 @@ class OpenRouterGateway:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ]
+            call_max_tokens = (
+                max(effective_max_tokens, self.settings.max_output_tokens)
+                if tier != "tier1_paid"
+                else effective_max_tokens
+            )
             try:
                 payload = self._call_chat_completion(
                     model_id=model_id,
                     messages=messages,
-                    max_tokens=max_tokens,
+                    max_tokens=call_max_tokens,
                     temperature=temperature,
                 )
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
-                if status in (402, 429, 502, 503, 504):
+                # Fallback ONLY when the model is unavailable, rate-limited, or quota/budget maxed out
+                if status in (402, 404, 429, 502, 503, 504):
                     reason = f"http_{status}"
                     self.store.set_model_cooldown(model_id, self.settings.cooldown_seconds, reason)
                     self.store.record_llm_usage(
@@ -341,11 +446,15 @@ class OpenRouterGateway:
                     status=f"error_{status}",
                     trip_id=trip_id,
                 )
-                errors.append(f"{model_id} ({tier}): HTTP {status}")
+                raise LLMError(
+                    f"{model_id} ({tier}) returned HTTP {status} (not a quota/availability error; not falling back): "
+                    f"{exc.response.text[:300]}"
+                ) from exc
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                errors.append(f"{model_id} ({tier}): unavailable ({exc})")
                 continue
             except httpx.HTTPError as exc:
-                errors.append(f"{model_id} ({tier}): {exc}")
-                continue
+                raise LLMError(f"{model_id} ({tier}) HTTP error: {exc}") from exc
 
             p_tok, c_tok, cost = self._compute_cost(model_id, tier, payload)
             self.store.record_llm_usage(
@@ -359,16 +468,21 @@ class OpenRouterGateway:
                 trip_id=trip_id,
             )
 
-            raw_content = (
-                payload.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
-            )
+            raw_content = self._extract_message_text(payload)
 
             try:
                 parsed = parse_pydantic_response(raw_content, response_model)
                 self.store.set_llm_cache(prompt_hash, model_id, parsed.model_dump_json())
                 return parsed
             except (ValidationError, json.JSONDecodeError) as parse_err:
-                if self.settings.max_repair_attempts > 0:
+                logger.error(
+                    "LLM parse error | task=%s | model=%s | error=%s\nRAW RESPONSE:\n%s",
+                    task_name,
+                    model_id,
+                    parse_err,
+                    raw_content[:4000],
+                )
+                if self.settings.max_repair_attempts > 0 and raw_content.strip():
                     repair_messages = messages + [
                         {"role": "assistant", "content": raw_content},
                         {"role": "user", "content": build_repair_prompt(raw_content, parse_err)},
@@ -377,8 +491,9 @@ class OpenRouterGateway:
                         repair_payload = self._call_chat_completion(
                             model_id=model_id,
                             messages=repair_messages,
-                            max_tokens=max_tokens,
+                            max_tokens=max(call_max_tokens, 8192),
                             temperature=0.0,
+                            use_json_mode=False,
                         )
                         rp_tok, rc_tok, rcost = self._compute_cost(model_id, tier, repair_payload)
                         self.store.record_llm_usage(
@@ -391,18 +506,25 @@ class OpenRouterGateway:
                             status="success",
                             trip_id=trip_id,
                         )
-                        repaired_raw = (
-                            repair_payload.get("choices", [{}])[0]
-                            .get("message", {})
-                            .get("content", "")
-                            or ""
-                        )
+                        repaired_raw = self._extract_message_text(repair_payload)
                         parsed = parse_pydantic_response(repaired_raw, response_model)
                         self.store.set_llm_cache(prompt_hash, model_id, parsed.model_dump_json())
                         return parsed
+                    except httpx.HTTPStatusError as repair_http_exc:
+                        r_status = repair_http_exc.response.status_code
+                        if r_status in (402, 404, 429, 502, 503, 504):
+                            self.store.set_model_cooldown(model_id, self.settings.cooldown_seconds, f"http_{r_status}")
+                            errors.append(f"{model_id} ({tier}) repair HTTP {r_status}")
+                            continue
+                        raise LLMError(
+                            f"{model_id} ({tier}) repair HTTP {r_status}: {repair_http_exc.response.text[:300]}"
+                        ) from repair_http_exc
                     except Exception as repair_exc:
-                        errors.append(f"{model_id} repair failed: {repair_exc}")
-                        continue
-                errors.append(f"{model_id} parse failed: {parse_err}")
+                        raise LLMError(
+                            f"{model_id} ({tier}) failed JSON/schema validation after repair (not falling back to any-free): {repair_exc}"
+                        ) from repair_exc
+                raise LLMError(
+                    f"{model_id} ({tier}) failed JSON/schema validation (not falling back to any-free): {parse_err}"
+                ) from parse_err
 
-        raise LLMError("All OpenRouter candidate models failed: " + "; ".join(errors))
+        raise LLMError("All OpenRouter candidate models failed (unavailable/rate-limited): " + "; ".join(errors))

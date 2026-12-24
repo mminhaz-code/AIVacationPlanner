@@ -79,6 +79,17 @@ class DayStop(BaseModel):
     is_mandatory: bool = False
 
 
+class BackupOption(BaseModel):
+    """Plan B indoor or scenic-drive attraction near a day's overnight/basecamp for storms or extreme heat."""
+
+    poi_id: str
+    name: str
+    category: str
+    drive_minutes_from_basecamp: float = Field(ge=0.0)
+    est_duration_hrs: float = Field(ge=0.25, le=12.0)
+    trigger_reason: str  # e.g., "heat (>= 95F)" or "afternoon thunderstorm risk"
+
+
 class DayPlan(BaseModel):
     """One day in a feasible packed road-trip path."""
 
@@ -88,10 +99,12 @@ class DayPlan(BaseModel):
     drive_hours: float
     visit_hours: float
     active_hours: float
+    rest_stop_hours: float = 0.0
     is_stretch_day: bool = False
     basecamp_hub: str | None = None
     is_hub_day_trip: bool = False
     stops: list[DayStop] = Field(default_factory=list)
+    weather_backups: list[BackupOption] = Field(default_factory=list)
     overnight_geo: GeoPoint
     overnight_label: str = ""
     trajectory: list[TrajectoryPoint] = Field(default_factory=list)

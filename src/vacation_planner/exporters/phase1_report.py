@@ -157,10 +157,17 @@ def render_phase1_markdown(
             if day.basecamp_hub:
                 tags.append(f"basecamp: {day.basecamp_hub}")
             tag_str = f" *({'; '.join(tags)})*" if tags else ""
+            rest_str = f", Rest {day.rest_stop_hours}h" if day.rest_stop_hours > 0 else ""
             lines.append(
                 f"- **Day {day.day_number}** ({day.start_time}–{day.end_time}{tag_str}): "
-                f"Drive {day.drive_hours}h, Visit {day.visit_hours}h — {stop_names} → Overnight: {day.overnight_label}"
+                f"Drive {day.drive_hours}h{rest_str}, Visit {day.visit_hours}h — {stop_names} → Overnight: {day.overnight_label}"
             )
+            if day.weather_backups:
+                b_str = "; ".join(
+                    f"{b.name} ({b.category}, {b.drive_minutes_from_basecamp:.0f}m, {b.trigger_reason})"
+                    for b in day.weather_backups
+                )
+                lines.append(f"  - *Plan B (weather backups):* {b_str}")
         if fp.is_underfilled and fp.refinement_suggestions:
             lines.append("")
             lines.append("> **Under-Filled Trip Suggestions (Next Refinement Round):**")

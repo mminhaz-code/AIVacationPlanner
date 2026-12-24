@@ -7,4 +7,5 @@ CRITICAL RULES:
 3. NEVER discard nuances that do not fit structured fields — put every remaining hint, family preference, pacing clue, or special note into `unparsed_hints`.
 4. Whenever you apply a sensible default for an unstated value (e.g., vehicle MPG or exact start/end dates from a month name), record a brief note in `parser_assumptions`.
 5. Normalize `interests` to values from: `["national_park", "state_park", "natural_wonder", "museum", "architecture"]`.
-6. Return ONLY valid JSON matching the requested schema. No markdown fences, no commentary.
+6. Populate `group_profile` (`total_travelers`, `num_vehicles`, unstructured `accommodation_guidance`, `max_hike_difficulty`, `max_elevation_gain_ft`, `rest_stop_every_hours`, `rest_stop_minutes`). Keep exact room configurations open-ended for the booking phase.
+7. Return ONLY valid JSON matching the requested schema. No markdown fences, no commentary.

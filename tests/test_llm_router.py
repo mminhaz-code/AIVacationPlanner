@@ -203,3 +203,69 @@ def test_schema_repair_recovers_malformed_json() -> None:
     assert res.answer == "repaired"
     assert res.score == 7
     assert attempt["n"] == 2
+
+
+@respx.mock
+def test_schema_error_does_not_fallback_to_tier3() -> None:
+    import pytest
+    from vacation_planner.llm.router import LLMError
+
+    store = SQLiteStore(":memory:")
+    settings = LLMSettings(
+        primary_free_model="user/primary:free",
+        enable_dynamic_free_fallback=True,
+        max_repair_attempts=1,
+    )
+    gw = OpenRouterGateway(
+        settings=settings,
+        store=store,
+        api_key="test-key",
+        disable_rate_limit_sleep=True,
+    )
+
+    respx.get("https://openrouter.ai/api/v1/models").mock(
+        return_value=httpx.Response(200, json=MOCK_CATALOG)
+    )
+
+    called_models: list[str] = []
+
+    def chat_handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        called_models.append(model)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"bad_field": true}'}}]},
+        )
+
+    respx.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=chat_handler)
+
+    with pytest.raises(LLMError, match="not falling back to any-free"):
+        gw.complete_structured(
+            task_name="t_no_fallback",
+            system_prompt="sys",
+            user_prompt="bad json",
+            response_model=SampleOutput,
+        )
+
+    # Should only have called the designated primary free model (initial + 1 repair), never Tier 3
+    assert called_models == ["user/primary:free", "user/primary:free"]
+
+
+def test_extract_json_handles_raw_newlines_and_ignores_inner_lists() -> None:
+    from vacation_planner.llm.json_repair import parse_pydantic_response
+    from vacation_planner.agents.intent_curator import _CuratedIntentLLMOutput
+
+    # Simulates an LLM writing literal unescaped newlines inside a Markdown string field
+    noisy_raw = (
+        '{\n'
+        '  "paraphrased_intent_markdown": "# Trip Intent\n- Bothell to Arches\n- Stay in Moab",\n'
+        '  "conditional_rules": [],\n'
+        '  "anchor_activities": [],\n'
+        '  "avoid_places": [],\n'
+        '  "city_basecamp_hints": ["Moab, UT (covers Arches & Canyonlands)", "Estes Park, CO (covers Rocky Mountain NP)"],\n'
+        '  "ambiguities_and_questions": ["Confirm dates?"]\n'
+        '}'
+    )
+    parsed = parse_pydantic_response(noisy_raw, _CuratedIntentLLMOutput)
+    assert "Bothell to Arches" in parsed.paraphrased_intent_markdown
+    assert len(parsed.city_basecamp_hints) == 2

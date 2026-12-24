@@ -41,8 +41,26 @@ def render_phase1_map(
     fmap = folium.Map(
         location=[intent.origin.geo.lat, intent.origin.geo.lon],
         zoom_start=5,
-        tiles="OpenStreetMap",
+        tiles=None,
     )
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles &copy; Esri",
+        name="Esri Street Map (Default)",
+        show=True,
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles &copy; Esri",
+        name="Esri World Topo (Parks & Terrain)",
+        show=False,
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles &copy; Esri",
+        name="Esri Satellite",
+        show=False,
+    ).add_to(fmap)
 
     folium.Marker(
         location=[intent.origin.geo.lat, intent.origin.geo.lon],

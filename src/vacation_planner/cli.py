@@ -144,10 +144,11 @@ def run_phase1(
     trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
     top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
     skip_osm: bool = typer.Option(False, "--skip-osm", help="Skip live OSM Overpass queries (use NPS + curated POIs only)."),
-    force_reparse: bool = typer.Option(False, "--force-reparse", help="Re-run Step 1 even if 01_intent.json exists."),
+    force: bool = typer.Option(False, "--force", help="Redo the entire Phase 1 pipeline (Steps 1-5) from scratch, ignoring saved checkpoints."),
+    force_reparse: bool = typer.Option(False, "--force-reparse", help="Re-run Step 1 only even if 01_intent.json exists."),
     skip_curate: bool = typer.Option(False, "--skip-curate", help="Skip automatic Phase 0 curation if 00_curated_intent.json is absent."),
 ) -> None:
-    """Run Phase 1 end-to-end (Steps 1-5 + End-of-Phase Advice) and export Folium map + Markdown summary."""
+    """Run Phase 1 end-to-end (Steps 1-5 + End-of-Phase Advice) with automatic checkpoint/resume."""
     settings = load_settings()
     ws = TripWorkspace(settings.trips_dir, trip_id)
     if not ws.exists(TripWorkspace.STAGE_RAW_INTENT):
@@ -176,7 +177,7 @@ def run_phase1(
         if ws.exists(TripWorkspace.STAGE_CURATED_INTENT_JSON):
             curated = ws.load_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, CuratedIntent)
             console.print(f"[cyan]Phase 0:[/cyan] Using curated intent v{curated.curator_version}.")
-        elif not skip_curate and (force_reparse or not ws.exists(TripWorkspace.STAGE_INTENT)):
+        elif not skip_curate and (force or force_reparse or not ws.exists(TripWorkspace.STAGE_INTENT)):
             console.print("[cyan]Phase 0:[/cyan] Auto-curating raw intent before Phase 1 ...")
             raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
             curated = IntentCuratorAgent(gateway, geocoder, nps_client).curate(
@@ -186,49 +187,89 @@ def run_phase1(
             ws.save_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, curated)
             ws.write_text(TripWorkspace.STAGE_CURATED_INTENT_MD, curated.paraphrased_intent_markdown)
 
-        # Step 1: Hybrid Intent Parsing
-        if ws.exists(TripWorkspace.STAGE_INTENT) and not force_reparse:
-            console.print("[cyan]Step 1:[/cyan] Loading existing 01_intent.json ...")
+        # Step 1: Hybrid Intent Parsing (resumes from 01_intent.json unless --force or --force-reparse)
+        if ws.exists(TripWorkspace.STAGE_INTENT) and not (force or force_reparse):
+            console.print("[cyan]Step 1:[/cyan] Resuming from existing 01_intent.json ...")
             trip_intent = ws.load_model(TripWorkspace.STAGE_INTENT, TripIntent)
         else:
             console.print("[cyan]Step 1:[/cyan] Parsing intent into structured TripIntent via OpenRouter ...")
             raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
-            trip_intent = IntentParserAgent(gateway, geocoder, nps_client).parse(
+            trip_intent = IntentParserAgent(
+                gateway,
+                geocoder,
+                nps_client,
+                default_max_poi_to_hotel_drive_minutes=settings.phase1.max_poi_to_hotel_drive_minutes,
+            ).parse(
                 trip_id,
                 raw_text,
                 curated=curated,
-                default_max_poi_to_hotel_drive_minutes=settings.phase1.max_poi_to_hotel_drive_minutes,
             )
             ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
 
         # Step 2: Route-First Corridor Generation + Multi-Category POI Discovery + Historical Weather
-        console.print(
-            f"[cyan]Step 2 (Round {trip_intent.iteration_round}):[/cyan] Routing highway alternatives, "
-            f"building up to {settings.phase1.max_candidate_paths} candidate loops "
-            f"(<= {int(settings.phase1.max_poi_overlap * 100)}% POI overlap) & fetching historical weather ..."
-        )
-        discovery = CorridorGenerator(
-            routing=routing,
-            nps_client=nps_client,
-            osm_client=osm_client,
-            weather_client=weather_client,
-            settings=settings.phase1,
-        ).generate(trip_intent, query_osm=not skip_osm)
-        ws.save_model(TripWorkspace.STAGE_CORRIDORS, discovery)
-        console.print(
-            f"  Found {len(discovery.corridors)} candidate loops and {len(discovery.pois)} unique POIs."
-        )
+        if ws.exists(TripWorkspace.STAGE_CORRIDORS) and not force:
+            console.print("[cyan]Step 2:[/cyan] Resuming from existing 02_corridors.json ...")
+            discovery = ws.load_model(TripWorkspace.STAGE_CORRIDORS, CorridorDiscoveryOutput)
+            console.print(
+                f"  Loaded {len(discovery.corridors)} candidate loops and {len(discovery.pois)} unique POIs."
+            )
+        else:
+            console.print(
+                f"[cyan]Step 2 (Round {trip_intent.iteration_round}):[/cyan] Routing highway alternatives, "
+                f"building up to {settings.phase1.max_candidate_paths} candidate loops "
+                f"(<= {int(settings.phase1.max_poi_overlap * 100)}% POI overlap) & fetching historical weather ..."
+            )
+            discovery = CorridorGenerator(
+                routing=routing,
+                nps_client=nps_client,
+                osm_client=osm_client,
+                weather_client=weather_client,
+                settings=settings.phase1,
+            ).generate(trip_intent, query_osm=not skip_osm)
+            ws.save_model(TripWorkspace.STAGE_CORRIDORS, discovery)
+            console.print(
+                f"  Found {len(discovery.corridors)} candidate loops and {len(discovery.pois)} unique POIs."
+            )
 
-        # Step 3: Batched POI Evaluation
-        console.print("[cyan]Step 3:[/cyan] Evaluating POIs in batches via OpenRouter ...")
+        # Step 3: Batched POI Evaluation (incremental checkpointing after every batch; resumes unless --force)
         existing_evals = (
             ws.load_list(TripWorkspace.STAGE_EVALUATED_POIS, EvaluatedPOI)
             if ws.exists(TripWorkspace.STAGE_EVALUATED_POIS)
             else None
         )
+        already_done = (
+            len({p.poi_id for p in existing_evals} & {p.poi_id for p in discovery.pois})
+            if (existing_evals and not force)
+            else 0
+        )
+        total_pois = len(discovery.pois)
+        if already_done >= total_pois and total_pois > 0 and not force:
+            console.print(
+                f"[cyan]Step 3:[/cyan] Resuming from existing 03_evaluated_pois.json ({already_done}/{total_pois} POIs complete) ..."
+            )
+        elif already_done > 0 and not force:
+            console.print(
+                f"[cyan]Step 3:[/cyan] Resuming POI evaluation ({already_done}/{total_pois} already saved, "
+                f"{total_pois - already_done} remaining) ..."
+            )
+        else:
+            console.print(
+                f"[cyan]Step 3:[/cyan] Evaluating {total_pois} POIs in batches of {settings.phase1.poi_eval_batch_size} via OpenRouter ..."
+            )
+
+        def _checkpoint_poi_batch(partial: list[EvaluatedPOI], done_count: int, total_count: int) -> None:
+            ws.save_list(TripWorkspace.STAGE_EVALUATED_POIS, partial)
+            console.print(f"  [dim]Checkpoint saved: {done_count}/{total_count} POIs evaluated.[/dim]")
+
         evaluated_pois = POIEvaluatorAgent(
             gateway=gateway, batch_size=settings.phase1.poi_eval_batch_size
-        ).evaluate_all(discovery.pois, trip_intent, existing_evaluated=existing_evals)
+        ).evaluate_all(
+            discovery.pois,
+            trip_intent,
+            existing_evaluated=existing_evals,
+            resume=not force,
+            on_batch_complete=_checkpoint_poi_batch,
+        )
         ws.save_list(TripWorkspace.STAGE_EVALUATED_POIS, evaluated_pois)
 
         # Step 4 & 5: Reward Scoring + Feasibility Day-Packing + Top-K Pruning + End-of-Phase Advice
@@ -294,10 +335,15 @@ def refine(
     trip_intent.iteration_round += 1
     trip_intent.refinement_history.append(f"Round {trip_intent.iteration_round}: " + ", ".join(changes))
     ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
+    # Invalidate cached corridors so Step 2 regenerates routes/POIs with the refined parameters,
+    # while Step 3 still resumes any already-evaluated POIs.
+    corridors_path = ws.path_for(TripWorkspace.STAGE_CORRIDORS)
+    if corridors_path.exists():
+        corridors_path.unlink()
     console.print(
         f"[green]Updated intent for Round {trip_intent.iteration_round}:[/green] {', '.join(changes)}"
     )
-    run_phase1(trip_id=trip_id, top_k=top_k, skip_osm=skip_osm, force_reparse=False)
+    run_phase1(trip_id=trip_id, top_k=top_k, skip_osm=skip_osm, force=False, force_reparse=False)
 
 
 @app.command()

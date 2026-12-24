@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from vacation_planner.llm.router import OpenRouterGateway
+from vacation_planner.models.common import UserOverride
 from vacation_planner.models.intent import TripIntent
 from vacation_planner.models.poi import EvaluatedPOI, RawPOI
 
@@ -133,18 +135,104 @@ class POIEvaluatorAgent:
             f"max_hike_difficulty={gp.max_hike_difficulty or 'unspecified'}, "
             f"max_elevation_gain_ft={gp.max_elevation_gain_ft if gp.max_elevation_gain_ft is not None else 'unspecified'}"
         )
+        example_schema = {
+            "evaluations": [
+                {
+                    "poi_id": "<exact poi_id from input>",
+                    "wow_score": 8.5,
+                    "wow_rationale": "One concise sentence explaining why this POI earned its score.",
+                    "recommended_duration_hrs": 3.0,
+                    "best_time_of_day": "morning | afternoon | any",
+                    "novelty_tag": "bucket_list | high | standard",
+                    "estimated_entry_fee_usd": 0.0,
+                    "requires_advance_ticket": False,
+                    "weather_advisory": "Concise heat/storm guidance from weather_by_window.",
+                }
+            ]
+        }
         return (
             "Evaluate EVERY POI below for a budget-conscious extended family road trip.\n"
             f"- Traveler interests: {intent.interests}\n"
             f"- Group mobility/hike limits (penalize strenuous-only stops or shorten to viewpoints if capped): {mobility_note}\n"
-            f"- Specific anchor activities/hikes requested (ensure estimated_visit_hours covers these!): {activities_summary}\n"
+            f"- Specific anchor activities/hikes requested (ensure recommended_duration_hrs covers these!): {activities_summary}\n"
             f"- Traveler soft hints (factor these into wow_score and duration): {intent.unparsed_hints}\n"
             "- Score wow_score on 1.0-10.0: 9-10 = iconic bucket-list park/wonder, "
             "7.5-8.9 = standout state park/monument/museum, 6-7.4 = good scenic/cultural stop, <6 = minor.\n"
             "- Give realistic family sightseeing durations (e.g., major National Park 5-8h, State Park 2-4h, museum 2-3h).\n"
-            "- Use weather_by_window to recommend best_time_of_day and write a concise weather_advisory.\n\n"
-            f"REQUIRED JSON SCHEMA:\n{json.dumps(_BatchPOIEvalResponse.model_json_schema(), indent=2)}\n\n"
+            "- Use weather_by_window to recommend best_time_of_day and write a concise weather_advisory.\n"
+            "- Keep internal reasoning brief and return ONLY the JSON object below (one item per input POI).\n\n"
+            f"REQUIRED JSON SCHEMA (return populated data in this exact shape):\n{json.dumps(example_schema, indent=2)}\n\n"
             f"POIS TO EVALUATE:\n{json.dumps(batch_payload, indent=2)}"
+        )
+
+    def _build_evaluated_poi(
+        self,
+        raw: RawPOI,
+        ev: _SinglePOIEval | None,
+        intent: TripIntent,
+        override: UserOverride | None = None,
+    ) -> EvaluatedPOI:
+        if ev is not None:
+            wow = ev.wow_score
+            rationale = ev.wow_rationale
+            dur = ev.recommended_duration_hrs
+            best_tod = ev.best_time_of_day
+            novelty_tag = ev.novelty_tag
+            list_fee = (
+                raw.list_entry_fee_usd
+                if raw.list_entry_fee_usd is not None
+                else ev.estimated_entry_fee_usd
+            )
+            req_ticket = raw.requires_advance_ticket or ev.requires_advance_ticket
+            wx_adv = ev.weather_advisory
+        else:
+            wow = min(10.0, max(5.0, raw.popularity_hint or 7.0))
+            rationale = "Baseline score from curated/popularity metadata."
+            dur = 4.0 if raw.category == "national_park" else 2.0
+            best_tod = "morning" if raw.category in {"national_park", "state_park"} else "any"
+            novelty_tag = "bucket_list" if raw.category == "national_park" else "standard"
+            list_fee = raw.list_entry_fee_usd or 0.0
+            req_ticket = raw.requires_advance_ticket
+            wx_adv = ""
+
+        if not wx_adv and raw.weather_profile and raw.weather_profile.best_window_label:
+            best_w = raw.weather_profile.windows.get(raw.weather_profile.best_window_label)
+            if best_w:
+                wx_adv = best_w.advisory
+
+        eff_fee = compute_effective_fee(
+            list_fee=list_fee,
+            category=raw.category,
+            state_code=raw.state_code,
+            covered_by_nps_pass=raw.covered_by_nps_pass,
+            intent=intent,
+        )
+
+        return EvaluatedPOI(
+            poi_id=raw.poi_id,
+            name=raw.name,
+            category=raw.category,
+            geo=raw.geo,
+            state_code=raw.state_code,
+            source=raw.source,
+            is_mandatory=raw.is_mandatory,
+            is_preferred=raw.is_preferred,
+            priority_boost=raw.priority_boost,
+            wow_score=round(wow, 2),
+            wow_rationale=rationale,
+            recommended_duration_hrs=round(dur, 2),
+            best_time_of_day=best_tod,
+            novelty_tag=novelty_tag,
+            novelty_multiplier=NOVELTY_MAP.get(novelty_tag, 1.0),
+            opening_hours=raw.opening_hours,
+            list_entry_fee_usd=round(list_fee, 2),
+            effective_fee_usd=eff_fee,
+            covered_by_nps_pass=raw.covered_by_nps_pass,
+            requires_advance_ticket=req_ticket,
+            ticket_url=raw.ticket_url,
+            weather_profile=raw.weather_profile,
+            weather_advisory=wx_adv,
+            user_override=override,
         )
 
     def evaluate_all(
@@ -152,97 +240,62 @@ class POIEvaluatorAgent:
         raw_pois: list[RawPOI],
         intent: TripIntent,
         existing_evaluated: list[EvaluatedPOI] | None = None,
+        *,
+        resume: bool = True,
+        on_batch_complete: Callable[[list[EvaluatedPOI], int, int], None] | None = None,
     ) -> list[EvaluatedPOI]:
-        """Batch-score all POIs and merge any existing human user_override entries."""
+        """Batch-score POIs, resuming already-evaluated POIs by default and checkpointing after each batch."""
         system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
+        existing_by_id: dict[str, EvaluatedPOI] = {
+            p.poi_id: p for p in (existing_evaluated or [])
+        }
         existing_overrides = {
-            p.poi_id: p.user_override
-            for p in (existing_evaluated or [])
+            poi_id: p.user_override
+            for poi_id, p in existing_by_id.items()
             if p.user_override is not None
         }
 
-        eval_by_id: dict[str, _SinglePOIEval] = {}
-        for batch_idx in range(0, len(raw_pois), self.batch_size):
-            batch = raw_pois[batch_idx : batch_idx + self.batch_size]
+        completed_by_id: dict[str, EvaluatedPOI] = {}
+        if resume:
+            for raw in raw_pois:
+                if raw.poi_id in existing_by_id:
+                    completed_by_id[raw.poi_id] = existing_by_id[raw.poi_id]
+
+        pending = [p for p in raw_pois if p.poi_id not in completed_by_id]
+        total_pois = len(raw_pois)
+
+        for batch_idx in range(0, len(pending), self.batch_size):
+            batch = pending[batch_idx : batch_idx + self.batch_size]
             user_prompt = self.build_user_prompt(batch, intent)
+            batch_num = (len(completed_by_id) // self.batch_size) + 1
 
             resp = self.gateway.complete_structured(
-                task_name=f"poi_eval_batch_{batch_idx // self.batch_size + 1}",
+                task_name=f"poi_eval_batch_{batch_num}",
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 response_model=_BatchPOIEvalResponse,
                 trip_id=intent.trip_id,
                 max_tokens=3000,
             )
-            for ev in resp.evaluations:
-                eval_by_id[ev.poi_id] = ev
-
-        results: list[EvaluatedPOI] = []
-        for raw in raw_pois:
-            ev = eval_by_id.get(raw.poi_id)
-            if ev is not None:
-                wow = ev.wow_score
-                rationale = ev.wow_rationale
-                dur = ev.recommended_duration_hrs
-                best_tod = ev.best_time_of_day
-                novelty_tag = ev.novelty_tag
-                list_fee = (
-                    raw.list_entry_fee_usd
-                    if raw.list_entry_fee_usd is not None
-                    else ev.estimated_entry_fee_usd
+            eval_by_id = {ev.poi_id: ev for ev in resp.evaluations}
+            for raw in batch:
+                completed_by_id[raw.poi_id] = self._build_evaluated_poi(
+                    raw=raw,
+                    ev=eval_by_id.get(raw.poi_id),
+                    intent=intent,
+                    override=existing_overrides.get(raw.poi_id),
                 )
-                req_ticket = raw.requires_advance_ticket or ev.requires_advance_ticket
-                wx_adv = ev.weather_advisory
-            else:
-                wow = min(10.0, max(5.0, raw.popularity_hint or 7.0))
-                rationale = "Baseline score from curated/popularity metadata."
-                dur = 4.0 if raw.category == "national_park" else 2.0
-                best_tod = "morning" if raw.category in {"national_park", "state_park"} else "any"
-                novelty_tag = "bucket_list" if raw.category == "national_park" else "standard"
-                list_fee = raw.list_entry_fee_usd or 0.0
-                req_ticket = raw.requires_advance_ticket
-                wx_adv = ""
 
-            if not wx_adv and raw.weather_profile and raw.weather_profile.best_window_label:
-                best_w = raw.weather_profile.windows.get(raw.weather_profile.best_window_label)
-                if best_w:
-                    wx_adv = best_w.advisory
+            if on_batch_complete is not None:
+                ordered_so_far = [
+                    completed_by_id[p.poi_id]
+                    for p in raw_pois
+                    if p.poi_id in completed_by_id
+                ]
+                on_batch_complete(ordered_so_far, len(ordered_so_far), total_pois)
 
-            eff_fee = compute_effective_fee(
-                list_fee=list_fee,
-                category=raw.category,
-                state_code=raw.state_code,
-                covered_by_nps_pass=raw.covered_by_nps_pass,
-                intent=intent,
-            )
-
-            results.append(
-                EvaluatedPOI(
-                    poi_id=raw.poi_id,
-                    name=raw.name,
-                    category=raw.category,
-                    geo=raw.geo,
-                    state_code=raw.state_code,
-                    source=raw.source,
-                    is_mandatory=raw.is_mandatory,
-                    is_preferred=raw.is_preferred,
-                    priority_boost=raw.priority_boost,
-                    wow_score=round(wow, 2),
-                    wow_rationale=rationale,
-                    recommended_duration_hrs=round(dur, 2),
-                    best_time_of_day=best_tod,
-                    novelty_tag=novelty_tag,
-                    novelty_multiplier=NOVELTY_MAP.get(novelty_tag, 1.0),
-                    opening_hours=raw.opening_hours,
-                    list_entry_fee_usd=round(list_fee, 2),
-                    effective_fee_usd=eff_fee,
-                    covered_by_nps_pass=raw.covered_by_nps_pass,
-                    requires_advance_ticket=req_ticket,
-                    ticket_url=raw.ticket_url,
-                    weather_profile=raw.weather_profile,
-                    weather_advisory=wx_adv,
-                    user_override=existing_overrides.get(raw.poi_id),
-                )
-            )
-
-        return results
+        return [
+            completed_by_id[p.poi_id]
+            for p in raw_pois
+            if p.poi_id in completed_by_id
+        ]

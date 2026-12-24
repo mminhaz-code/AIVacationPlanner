@@ -101,7 +101,18 @@ class IntentCuratorAgent:
             )
 
         example_template = {
-            "paraphrased_intent_markdown": "# Curated Trip Intent\n- Dates & Duration: ...\n- Origin & Anchors: ...",
+            "paraphrased_intent_markdown": (
+                "# Curated Trip Intent\n\n"
+                "## Dates & Duration\n- ...\n\n"
+                "## Origin, Route & Anchors\n- ...\n\n"
+                "## Group Profile & Mobility\n- ...\n\n"
+                "## Driving & Rest Limits\n- ...\n\n"
+                "## Interests & Specific Activities\n- ...\n\n"
+                "## Passes Held\n- ...\n\n"
+                "## Dietary & Groceries\n- ...\n\n"
+                "## Lodging Guidance & Basecamps\n- ...\n\n"
+                "## Exclusions & Plan B\n- ..."
+            ),
             "conditional_rules": [
                 {
                     "condition_place": "City or corridor name",
@@ -159,12 +170,15 @@ class IntentCuratorAgent:
                 rule.target_geo = self._resolve_point(rule.target_attraction)
             resolved_rules.append(rule)
 
+        # Guard against models double-escaping newlines inside JSON strings
+        clean_md = llm_out.paraphrased_intent_markdown.replace("\\n", "\n").replace("\\t", "  ").strip()
+
         return CuratedIntent(
             trip_id=trip_id,
             curator_version=next_version,
             raw_intent_text=raw_intent_text,
             addendums=addendums,
-            paraphrased_intent_markdown=llm_out.paraphrased_intent_markdown,
+            paraphrased_intent_markdown=clean_md,
             conditional_rules=resolved_rules,
             anchor_activities=llm_out.anchor_activities,
             avoid_places=llm_out.avoid_places,

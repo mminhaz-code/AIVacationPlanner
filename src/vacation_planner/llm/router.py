@@ -326,12 +326,14 @@ class OpenRouterGateway:
         if not self._extract_message_text(payload).strip():
             retry_cap = max(max_tokens * 2, 16384)
             logger.warning(
-                "Model %s returned empty content; retrying without response_format with max_tokens=%d",
+                "Model %s returned empty content; retrying without response_format with max_tokens=%d and reasoning.effort=low",
                 model_id,
                 retry_cap,
             )
             body.pop("response_format", None)
             body["max_tokens"] = retry_cap
+            if "reasoning" in body:
+                body["reasoning"] = {"effort": "low"}
             retry_resp = self._http.post(
                 f"{self.base_url}/chat/completions",
                 headers=self._headers(),

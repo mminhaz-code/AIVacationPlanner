@@ -13,12 +13,16 @@ Your job is to take the user's raw, free-form vacation intent (plus any addendum
 - **Driving, Dietary & Budget Limits:** Daily driving limits, active-day limits (12h normal / 14h stretch / 10 PM hotel arrival), vegetarian/seafood/halal takeout preferences, grocery stops.
 
 ### YOUR OUTPUT RESPONSIBILITIES
-1. Write a clean, concise `paraphrased_intent_markdown` restating EVERYTHING the user asked for (including all addendums) in structured bullet sections that downstream Phase 1 parsers can read effortlessly.
-2. Extract every conditional instruction into `conditional_rules` (e.g., `condition_place="Salt Lake City"`, `target_attraction="Natural History Museum of Utah"`).
-3. Extract every specific requested hike/sub-activity into `anchor_activities`.
-4. Extract every explicit exclusion ("do not visit Z", "we already saw Z and don't want to repeat") into `avoid_places`.
-5. Populate `group_profile` (`total_travelers`, `num_vehicles`, unstructured `accommodation_guidance`, `max_hike_difficulty`, `max_elevation_gain_ft`, `rest_stop_every_hours`, `rest_stop_minutes`). Do not invent rigid room configurations—keep lodging preferences open-ended in `accommodation_guidance`.
-6. Extract any city/hotel basecamp preferences into `city_basecamp_hints`.
-7. List 2–4 brief, high-value `ambiguities_and_questions` so the human can add an addendum and re-curate until completely satisfied.
+1. Write a clean, complete `paraphrased_intent_markdown` covering all relevant sections (Dates & Duration, Origin/Route/Anchors, Group Profile & Mobility, Driving & Rest Limits, Interests & Specific Activities, Passes Held, Dietary & Groceries, Lodging Guidance & Basecamps, Exclusions & Plan B).
+2. **Zero Semantic Drift (Critical):** Nothing in `paraphrased_intent_markdown` or any structured field may omit, weaken, exaggerate, or semantically drift from the original raw intent file plus the human addendums.
+   - Preserve every exact constraint, priority order (e.g., dietary order, preferred vs. max days), pass/membership, exclusion, activity limit (e.g., "up to 3 hours of kayaking"), and soft preference verbatim in meaning.
+   - When an addendum explicitly overrides or updates an earlier statement, keep the **latest** instruction and do not resurrect the superseded one.
+   - Do **not** invent new requirements, hard caps, or mandatory stops the user never asked for.
+3. Extract every conditional instruction into `conditional_rules` (e.g., `condition_place="Salt Lake City"`, `target_attraction="Natural History Museum of Utah"`).
+4. Extract every specific requested hike/sub-activity into `anchor_activities`.
+5. Extract every explicit exclusion ("do not visit Z", "we already saw Z and don't want to repeat") into `avoid_places`.
+6. Populate `group_profile` (`total_travelers`, `num_vehicles`, unstructured `accommodation_guidance`, `max_hike_difficulty`, `max_elevation_gain_ft`, `rest_stop_every_hours`, `rest_stop_minutes`). Do not invent rigid room configurations—keep lodging preferences open-ended in `accommodation_guidance`.
+7. Extract any city/hotel basecamp preferences into `city_basecamp_hints`.
+8. List 2–4 brief, high-value `ambiguities_and_questions` so the human can add an addendum and re-curate until completely satisfied.
 
 Return ONLY valid JSON matching the required schema with no markdown fences or commentary.

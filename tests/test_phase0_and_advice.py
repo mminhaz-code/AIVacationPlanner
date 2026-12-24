@@ -287,3 +287,83 @@ def test_phase_advisor_offline_fallback() -> None:
     assert "Northern Scenic Loop" in advice.headline
     assert any("Arches National Park" in w for w in advice.practical_travel_warnings)
     assert advice.recommended_next_step
+
+
+def test_poi_eval_incremental_checkpoint_resume_and_force(tmp_path: Path) -> None:
+    from vacation_planner.agents.poi_eval_agent import _BatchPOIEvalResponse, _SinglePOIEval
+
+    gw, store = _make_gateway(tmp_path)
+    try:
+        intent = TripIntent(
+            trip_id="resume_test",
+            raw_intent_text="Road trip to parks.",
+            origin=PlaceTarget(name="Bothell, WA", geo=GeoPoint(lat=47.76, lon=-122.20)),
+            date_window=DateWindow(start_earliest=date(2026, 8, 1), end_latest=date(2026, 8, 10)),
+        )
+        raw_pois = [
+            RawPOI(
+                poi_id=f"p{i}",
+                name=f"Park {i}",
+                category="state_park",
+                geo=GeoPoint(lat=40.0 + i * 0.1, lon=-105.0),
+                source="osm",
+            )
+            for i in range(1, 5)
+        ]
+
+        seen_batches: list[list[str]] = []
+        crash_on_second_call = {"flag": True}
+
+        def fake_complete_structured(*, user_prompt: str, **kwargs):
+            ids = [p.poi_id for p in raw_pois if f'"poi_id": "{p.poi_id}"' in user_prompt]
+            seen_batches.append(ids)
+            if crash_on_second_call["flag"] and len(seen_batches) == 2:
+                raise RuntimeError("Simulated crash on batch 2")
+            return _BatchPOIEvalResponse(
+                evaluations=[
+                    _SinglePOIEval(
+                        poi_id=pid,
+                        wow_score=8.0,
+                        wow_rationale="Nice park.",
+                        recommended_duration_hrs=2.5,
+                    )
+                    for pid in ids
+                ]
+            )
+
+        gw.complete_structured = fake_complete_structured  # type: ignore[method-assign]
+        agent = POIEvaluatorAgent(gateway=gw, batch_size=2)
+
+        saved_checkpoint: list[EvaluatedPOI] = []
+
+        def on_batch(partial: list[EvaluatedPOI], done: int, total: int) -> None:
+            saved_checkpoint.clear()
+            saved_checkpoint.extend(partial)
+
+        # First run crashes on batch 2, but batch 1 (p1, p2) is checkpointed
+        try:
+            agent.evaluate_all(raw_pois, intent, resume=True, on_batch_complete=on_batch)
+            assert False, "Expected simulated crash"
+        except RuntimeError:
+            pass
+
+        assert [p.poi_id for p in saved_checkpoint] == ["p1", "p2"]
+
+        # Second run resumes from p3, p4 without re-evaluating p1, p2
+        crash_on_second_call["flag"] = False
+        seen_batches.clear()
+        final = agent.evaluate_all(
+            raw_pois, intent, existing_evaluated=saved_checkpoint, resume=True, on_batch_complete=on_batch
+        )
+        assert seen_batches == [["p3", "p4"]]
+        assert [p.poi_id for p in final] == ["p1", "p2", "p3", "p4"]
+
+        # Third run with resume=False (--force) re-evaluates all 4 POIs
+        seen_batches.clear()
+        forced = agent.evaluate_all(
+            raw_pois, intent, existing_evaluated=final, resume=False, on_batch_complete=on_batch
+        )
+        assert seen_batches == [["p1", "p2"], ["p3", "p4"]]
+        assert len(forced) == 4
+    finally:
+        store.close()

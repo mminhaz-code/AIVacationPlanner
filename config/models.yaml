@@ -37,5 +37,5 @@ phase1:
   poi_search_radius_miles: 25.0
   max_poi_to_hotel_drive_minutes: 90.0
   max_pois_per_corridor: 35
-  poi_eval_batch_size: 12
+  poi_eval_batch_size: 6
   weather_years: 5

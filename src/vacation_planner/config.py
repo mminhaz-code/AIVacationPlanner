@@ -35,6 +35,7 @@ class Phase1Settings(BaseModel):
     top_k_paths: int = Field(default=3, ge=1)
     corridor_buffer_miles: float = Field(default=150.0, gt=0.0)
     poi_search_radius_miles: float = Field(default=25.0, gt=0.0)
+    max_poi_to_hotel_drive_minutes: float = Field(default=90.0, gt=5.0, le=240.0)
     max_pois_per_corridor: int = Field(default=35, ge=5)
     poi_eval_batch_size: int = Field(default=12, ge=1, le=25)
     weather_years: int = Field(default=5, ge=1, le=15)

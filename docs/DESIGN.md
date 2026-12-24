@@ -1,7 +1,7 @@
 # AI Vacation Planner — System Design Document
 
-**Version:** 1.1 (Updated per `docs/design-review.txt`)  
-**Date:** December 20, 2026  
+**Version:** 1.2 (Updated with Phase 0 Intent Curator, Conditional Rules, 90-Min Basecamp Config & End-of-Phase Advice)  
+**Date:** December 23, 2026  
 **Source Requirements:** [`docs/AIVacationPlanner.md`](./AIVacationPlanner.md) | [`docs/design-review.txt`](./design-review.txt)  
 **Target Use Case:** Personal, non-commercial, budget-optimized family road-trip planning powered by OpenRouter (user-configured free/budget-capped models) and open-source/free tooling.
 
@@ -70,22 +70,32 @@ flowchart TB
 
 ---
 
-## 3. End-to-End 3-Phase Workflow (Mapping All 10 Steps)
+## 3. End-to-End Workflow (Phase 0 + 3 Planning Phases)
 
-The workflow is modeled as a resumable state machine with **three explicit HITL gates**, directly matching your intended usage pattern:
+The workflow is modeled as a resumable state machine with **Phase 0 intent curation**, **three planning phases with explicit HITL gates**, and an **end-of-phase LLM advisor (`PhaseAdvisorAgent`)** that summarizes trade-offs and intent-improvement tips at the end of every phase.
 
-### Phase 1: Intention → Path Proposals (Steps 1–5)
+### Phase 0: Intent Curator (`vplan curate`, Iterative Loop)
+*Goal: Paraphrase messy, unstructured raw user intent (and any iterative addendums) into a clean, system-aligned curated intent before Phase 1 runs.*
+
+- **`IntentCuratorAgent`** reads `00_raw_intent.md` (plus any `--addendum` / `--addendum-file` revisions), outputs a clean Markdown paraphrase (`00_curated_intent.md`) and structured sidecar (`00_curated_intent.json`) containing:
+  - **`conditional_rules`**: Unstructured conditional instructions such as *"look for attraction X if passing through Y"* (`include_if_passing_through`) or *"do not visit Z"* (`avoid_if_passing_through` / `avoid_places`).
+  - **`anchor_activities`**: Specific hikes or activities requested inside an anchor destination (e.g., *"Delicate Arch sunset hike in Arches NP"*).
+  - **`city_basecamp_hints`** and **`ambiguities_and_questions`** for the user to confirm.
+- Users can loop `vplan curate --trip-id <id> --addendum "..."` as many times as needed (`curator_version` increments each pass) until satisfied.
+
+### Phase 1: Intention → Path Proposals (Steps 1–5 + End-of-Phase Advice)
 *Goal: Generate, weather-check, score, and feasibility-check multiple candidate road-trip loops.*
 
 | Step | Component | Type | Behavior |
 | :--- | :--- | :--- | :--- |
-| **1. Hybrid Intent Parsing** | `IntentParserAgent` | LLM + Pydantic | Extracts structured constraints into `01_intent.json` while **preserving the full `raw_intent_text` and `unparsed_hints`** for anything that cannot cleanly map to JSON. Explicitly separates `mandatory_anchors` (hard requirements) from `preferred_places` (soft preferences with priority boost) and captures `passes_held` (e.g., *America the Beautiful* pass, specific state park passes). |
-| **2. Corridor, POI & Weather Discovery** | `RouteAndPOIService` + `WeatherService` | Deterministic (APIs) | Generates **up to 12 candidate round-trip loop paths** (allowing up to **75% POI overlap** across variants) connecting origin (`Bothell, WA`) and mandatory anchors (`Rocky Mountain NP`, `Arches NP`) via different outbound/return legs and stop combinations. Queries NPS API, OSM Overpass, and Wikipedia/Wikidata within a buffer of each corridor. Consults **Open-Meteo Historical Weather API** across sub-windows (e.g., **Early vs. Mid vs. Late August**, 5–10 year normals) to compute per-POI weather suitability (heat extremes, monsoon/thunderstorm days, rain risk). |
-| **3. POI Evaluation** | `POIEvaluatorAgent` | LLM (Batched) + APIs | Fetches ratings, review snippets, opening hours, ticket/timed-entry requirements, entry fees (net of `passes_held`), and historical weather profiles. Prompts the LLM in batches (10–15 POIs per call), passing `unparsed_hints` and `preferred_places` as context, to assign `wow_score` (1–10), `recommended_duration_hrs`, `weather_advisory`, and `novelty_tag`. |
-| **4. Path Reward Scoring** | `RewardEngine` | Deterministic | Calculates each candidate loop's reward per sub-window (e.g., Early vs. Late August): `Reward = sum(wow_score * visit_duration_hrs * novelty * weather_factor * preference_boost) - (drive_penalty * total_driving_hrs)`. Ranks paths and pauses for **HITL Gate 1** so you can adjust wow scores, drop places you've already visited, or pin must-sees. |
-| **5. Feasibility & Day-Packing** | `FeasibilitySolver` | Deterministic | Packs POIs and driving legs into days respecting hard constraints: standard day `<= 12h` (drive + visit), at most 1–2 stretch days `<= 14h`, hotel arrival `<= 10:00 PM`, daily driving `<= 12h` (prefer `< 9h`), and POI opening hours. Computes an **estimated timestamped trajectory** (where the family is at 8 AM, 1 PM, 7 PM each day). Eliminates bottom paths and carries forward the **top ~3 feasible high-reward paths** (configurable `top_k_paths`, default `3`) to Phase 2. |
+| **1. Hybrid Intent Parsing** | `IntentParserAgent` | LLM + Pydantic | Consumes `00_curated_intent.json` (when present) or raw intent, extracts structured constraints into `01_intent.json`, merges `conditional_rules`, `anchor_activities`, `avoid_places`, `unparsed_hints`, `passes_held`, and configurable `max_poi_to_hotel_drive_minutes` (default `90.0` min). |
+| **2. Corridor, POI & Weather Discovery** | `CorridorGenerator` + `OpenMeteoClient` | Deterministic (APIs) | Routes real highway alternatives (`OSRM`/`Geoapify`) across all 50 US states + DC + 13 Canadian provinces, generating **up to 12 candidate loops** (`<= 75%` POI overlap). Applies substring `avoid_places` exclusion and evaluates `conditional_rules` per loop to inject matching attractions when passing through the trigger city/corridor. Fetches **Open-Meteo** 5-year historical weather normals across sub-windows. |
+| **3. POI Evaluation** | `POIEvaluatorAgent` | LLM (Batched) + APIs | Prompts the LLM in batches (10–15 POIs/call) with an explicit 1–10 wow rubric, `unparsed_hints`, and `anchor_activities` (so requested hikes are factored into visit hours and wow scores) to assign `wow_score`, `recommended_duration_hrs`, `weather_advisory`, and `novelty_tag`. |
+| **4. Path Reward Scoring** | `RewardEngine` | Deterministic | Calculates each candidate loop's reward per sub-window accounting for `passes_held` net fees, weather suitability, and `user_override` edits. |
+| **5. Feasibility & Day-Packing** | `FeasibilitySolver` | Deterministic | Orders POIs strictly by cumulative road-mile marker, clusters nearby POIs into multi-night basecamp hubs using configurable `max_poi_to_hotel_drive_minutes` (default `90` min ≈ ~61.5 mi radius), packs days (`<= 12h` std, `<= 14h` max 2 stretch days, `<= 10 PM` arrival), flags under-filled trips with refinement suggestions, and keeps the **top `K` (default 3) feasible paths**. |
+| **5b. End-of-Phase Advisor** | `PhaseAdvisorAgent` | LLM (w/ offline fallback) | Synthesizes Phase 1 findings, weather trade-offs, timed-entry/heat warnings, and actionable Round-2 intent improvement tips into `05_phase1_advice.json`, terminal summary panel, and `exports/phase1_summary.md`. |
 
-> **HITL Loop 1:** Review ranked feasible loops on an interactive map alongside Early/Mid/Late August weather suitability, tweak individual POI wow scores/durations, toggle POIs on/off, or adjust max daily hours. Only Steps 4–5 re-run (instant, zero LLM calls).
+> **HITL Loop 1:** Review ranked feasible loops, the interactive map, and the **End-of-Phase 1 Advice**. Either tweak `03_evaluated_pois.json` and run `vplan rescore` (offline, zero LLM calls), run `vplan refine` (`--radius-miles`, `--shorten-days`, `--add-preferred`), or add an addendum via `vplan curate` and re-run Phase 1.
 
 ---
 

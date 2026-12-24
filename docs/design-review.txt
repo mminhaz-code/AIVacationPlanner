@@ -39,5 +39,26 @@ About evalutaton do we not not need to give more explanation as user prompt to e
 
 In feasibility.py how do you order the POIs. These should be ordered in according to how they fall in the tavel path. In some cases we may take hotel near to multiple POI and drive back and forth. I think you need to work on this ordering more. Had you started with some directions (google map or any other source) covering the different round trips covering the anchor points, ordering would be easier. 
 
+--------------------------------
+MileStone 1 - further review
+
+Given the complexity of the intent I am thinking of another phase before phase 1 - intent curator - may call it phase 0. When humans gives an intnet parphrase it based on the system's abilities into an intent that system can parse easily. This may be done with LLM (using openrouther) - but decide whatever is the best way to do it. This will reduce misunderstanding. Subsequent phases will use the curated intent. Humans can update intent or give addendumss and get it curated again and do the whole loop as many times until satisfaction. 
+
+From the intent you may look for unstructured instructions like: look for a particular attraction X if we are going through Y. Or, do not visit Z. Intent may say, we would like to do a particular hike in the anchor destination. You may use openrouter llm to have these instructions rephrased as needed. These can be used to find addtional more attractions near the major POIs that are being considered. Or avoid POI we have no interest in.
+
+Also intent may say, find cities near the POIs. Basically for now we are staying in hotels. So it may happen that there are cities covering more than one attractions. For example moab is near to Arches and Canyon Land national parks. If going to the spot is less than 90 minutes, it may be better to stay in one hotel and cover multiple POI. So you may put a config that will define this max distance multiple POI to accomodation (like 90 min here).
+
+At the end of each phase give summarized advice to the human. You can have these advice LLM generated based on your findings and whatever advice available online. This will enable humans to improve the intents and give a second run.
+
+
+
+
+
+
+
+
+
+
+
 
 

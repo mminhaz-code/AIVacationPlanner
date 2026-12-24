@@ -31,6 +31,7 @@ phase1:
   top_k_paths: 3
   corridor_buffer_miles: 150.0
   poi_search_radius_miles: 25.0
+  max_poi_to_hotel_drive_minutes: 90.0
   max_pois_per_corridor: 35
   poi_eval_batch_size: 12
   weather_years: 5

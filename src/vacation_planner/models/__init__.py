@@ -1,5 +1,11 @@
-"""Pydantic v2 domain models for all Phase 1 JSON checkpoints."""
+"""Pydantic v2 domain models for Phase 0 and Phase 1 JSON checkpoints."""
 
+from vacation_planner.models.advice import (
+    AnchorActivity,
+    ConditionalRule,
+    CuratedIntent,
+    PhaseAdvice,
+)
 from vacation_planner.models.common import GeoPoint, SubWindow, UserOverride
 from vacation_planner.models.intent import (
     DateWindow,
@@ -25,8 +31,11 @@ from vacation_planner.models.poi import EvaluatedPOI, RawPOI
 from vacation_planner.models.weather import POIWeatherProfile, WeatherWindowStats
 
 __all__ = [
+    "AnchorActivity",
+    "ConditionalRule",
     "CorridorDiscoveryOutput",
     "CorridorLoop",
+    "CuratedIntent",
     "DateWindow",
     "DayPlan",
     "DayStop",
@@ -38,6 +47,7 @@ __all__ = [
     "LodgingPreferences",
     "POIWeatherProfile",
     "PassesHeld",
+    "PhaseAdvice",
     "PlaceTarget",
     "RawPOI",
     "ScoredPath",

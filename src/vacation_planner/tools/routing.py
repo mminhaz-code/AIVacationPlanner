@@ -75,7 +75,7 @@ class OSRMProvider:
         return ";".join(f"{p.lon:.5f},{p.lat:.5f}" for p in points)
 
     def route_alternatives(
-        self, waypoints: list[GeoPoint], max_alternatives: int = 3
+        self, waypoints: list[GeoPoint], max_alternatives: int = 7
     ) -> list[RouteResult]:
         """Fetch up to `max_alternatives` real highway routes between waypoints."""
         if len(waypoints) < 2:

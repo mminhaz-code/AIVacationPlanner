@@ -16,11 +16,14 @@ class TripWorkspace:
     """Manages reading/writing human-readable JSON stage files for a single trip."""
 
     STAGE_RAW_INTENT = "00_raw_intent.md"
+    STAGE_CURATED_INTENT_MD = "00_curated_intent.md"
+    STAGE_CURATED_INTENT_JSON = "00_curated_intent.json"
     STAGE_INTENT = "01_intent.json"
     STAGE_CORRIDORS = "02_corridors_and_pois.json"
     STAGE_EVALUATED_POIS = "03_evaluated_pois.json"
     STAGE_SCORED_PATHS = "04_scored_paths.json"
     STAGE_FEASIBLE_PATHS = "05_feasible_paths.json"
+    STAGE_PHASE1_ADVICE = "05_phase1_advice.json"
 
     def __init__(self, trips_root: Path, trip_id: str) -> None:
         self.trips_root = Path(trips_root)

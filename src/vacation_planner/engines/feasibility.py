@@ -19,7 +19,13 @@ from vacation_planner.models.path import (
 )
 from vacation_planner.models.poi import EvaluatedPOI
 
-BASECAMP_CLUSTER_RADIUS_MILES = 45.0
+DEFAULT_MAX_POI_TO_HOTEL_DRIVE_MINUTES = 90.0
+
+
+def drive_minutes_to_cluster_radius_miles(max_drive_minutes: float) -> float:
+    """Convert one-way POI-to-hotel drive time (minutes) into a straight-line clustering radius (miles)."""
+    # Assumes ~50 mph average road speed and 1.22 road-to-geodesic circuity factor
+    return round(max(10.0, (max_drive_minutes / 60.0) * 50.0 / 1.22), 2)
 
 
 def _parse_hhmm(hhmm: str) -> float:
@@ -77,14 +83,18 @@ def order_pois_along_route(
 
 def group_into_basecamp_clusters(
     ordered_pois: list[EvaluatedPOI],
-    radius_miles: float = BASECAMP_CLUSTER_RADIUS_MILES,
+    max_drive_minutes: float = DEFAULT_MAX_POI_TO_HOTEL_DRIVE_MINUTES,
+    radius_miles: float | None = None,
 ) -> list[list[EvaluatedPOI]]:
     """
-    Group consecutive route-ordered POIs that sit within `radius_miles` of a shared hub
-    (e.g., Arches NP + Canyonlands NP + Dead Horse Point SP around Moab).
+    Group consecutive route-ordered POIs that sit within `max_drive_minutes` (default 90 min)
+    of a shared basecamp city/hotel (e.g., Arches NP + Canyonlands NP + Dead Horse Point SP around Moab).
     Within a multi-POI cluster, the family stays at one basecamp hotel and drives
     back-and-forth on consecutive days instead of changing hotels every night.
     """
+    effective_radius = (
+        radius_miles if radius_miles is not None else drive_minutes_to_cluster_radius_miles(max_drive_minutes)
+    )
     clusters: list[list[EvaluatedPOI]] = []
     for poi in ordered_pois:
         if not clusters:
@@ -94,7 +104,7 @@ def group_into_basecamp_clusters(
         # Compute centroid of current cluster
         c_lat = sum(p.geo.lat for p in cur_cluster) / len(cur_cluster)
         c_lon = sum(p.geo.lon for p in cur_cluster) / len(cur_cluster)
-        if geodesic((c_lat, c_lon), (poi.geo.lat, poi.geo.lon)).miles <= radius_miles:
+        if geodesic((c_lat, c_lon), (poi.geo.lat, poi.geo.lon)).miles <= effective_radius:
             cur_cluster.append(poi)
         else:
             clusters.append([poi])
@@ -214,8 +224,11 @@ class FeasibilitySolver:
             cur_basecamp_hub = None
             cur_is_hub_trip = False
 
-        # Group consecutive close POIs into basecamp clusters
-        clusters = group_into_basecamp_clusters(ordered_pois)
+        # Group consecutive POIs within configurable max_poi_to_hotel_drive_minutes into basecamp clusters
+        clusters = group_into_basecamp_clusters(
+            ordered_pois,
+            max_drive_minutes=limits.max_poi_to_hotel_drive_minutes,
+        )
 
         for cluster in clusters:
             is_multi_poi_hub = len(cluster) >= 2

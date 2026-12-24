@@ -196,14 +196,18 @@ class CorridorGenerator:
         )
         nps_catalog = self.nps_client.fetch_parks_by_states(us_states)
 
-        avoid_lower = {a.strip().lower() for a in intent.avoid_places}
+        avoid_lower = {a.strip().lower() for a in intent.avoid_places if a.strip()}
+        for rule in intent.conditional_rules:
+            if rule.action in ("avoid_place", "avoid_if_passing_through") and rule.target_attraction.strip():
+                avoid_lower.add(rule.target_attraction.strip().lower())
         mandatory_names = {a.name.strip().lower() for a in anchors}
         preferred_map = {p.name.strip().lower(): p for p in intent.preferred_places}
 
         pois_by_id: dict[str, RawPOI] = {}
 
         def _register_poi(poi: RawPOI) -> None:
-            if poi.name.strip().lower() in avoid_lower:
+            pname = poi.name.strip().lower()
+            if any(av in pname or pname in av for av in avoid_lower):
                 return
             # Deduplicate within 1 km of an already-registered POI
             for existing in pois_by_id.values():
@@ -389,10 +393,49 @@ class CorridorGenerator:
 
             # Attach all POIs within corridor buffer of this loop's real road polyline
             scored_on_route: list[tuple[RawPOI, float, float]] = []
+            attached_ids: set[str] = set()
             for poi in all_pois_by_id.values():
                 dist_mi, mile_marker = _distance_and_mile_marker(poi.geo, route_res.polyline, cum_miles)
                 if poi.is_mandatory or poi in stop_pois or dist_mi <= search_radius_mi * 2.0:
                     scored_on_route.append((poi, dist_mi, mile_marker))
+                    attached_ids.add(poi.poi_id)
+
+            # Evaluate conditional rules (e.g., 'look for attraction X if passing through Y')
+            for rule in intent.conditional_rules:
+                if rule.action != "include_if_passing_through" or not rule.target_attraction.strip():
+                    continue
+                cond_hit = False
+                if rule.condition_geo is not None:
+                    c_dist, _ = _distance_and_mile_marker(rule.condition_geo, route_res.polyline, cum_miles)
+                    cond_hit = c_dist <= max(35.0, search_radius_mi)
+                if not cond_hit and rule.condition_place.strip():
+                    cond_l = rule.condition_place.strip().lower()
+                    cond_hit = any(cond_l in p.name.lower() for p, _, _ in scored_on_route)
+                if not cond_hit:
+                    continue
+                target_geo = rule.target_geo or rule.condition_geo
+                if target_geo is None:
+                    continue
+                slug = "".join(ch if ch.isalnum() else "_" for ch in rule.target_attraction.lower()).strip("_")
+                cond_poi_id = f"cond_{slug}"
+                if cond_poi_id in attached_ids:
+                    continue
+                if cond_poi_id not in all_pois_by_id:
+                    all_pois_by_id[cond_poi_id] = RawPOI(
+                        poi_id=cond_poi_id,
+                        name=rule.target_attraction,
+                        category="conditional_attraction",
+                        geo=target_geo,
+                        source="conditional_rule",
+                        is_preferred=True,
+                        priority_boost=1.3,
+                        popularity_hint=8.5,
+                        description=rule.notes or f"Requested if passing through {rule.condition_place}",
+                    )
+                t_poi = all_pois_by_id[cond_poi_id]
+                t_dist, t_mile = _distance_and_mile_marker(t_poi.geo, route_res.polyline, cum_miles)
+                scored_on_route.append((t_poi, t_dist, t_mile))
+                attached_ids.add(cond_poi_id)
 
             # Cap to max_pois_per_corridor (keeping mandatory + preferred + highest popularity)
             scored_on_route.sort(

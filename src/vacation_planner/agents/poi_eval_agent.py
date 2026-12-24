@@ -123,9 +123,15 @@ class POIEvaluatorAgent:
             }
             for p in batch
         ]
+        activities_summary = [
+            f"{a.anchor_name}: {a.activity_name}"
+            + (f" (~{a.est_duration_hrs}h)" if a.est_duration_hrs else "")
+            for a in intent.anchor_activities
+        ]
         return (
             "Evaluate EVERY POI below for a budget-conscious extended family road trip.\n"
             f"- Traveler interests: {intent.interests}\n"
+            f"- Specific anchor activities/hikes requested (ensure estimated_visit_hours covers these!): {activities_summary}\n"
             f"- Traveler soft hints (factor these into wow_score and duration): {intent.unparsed_hints}\n"
             "- Score wow_score on 1.0-10.0: 9-10 = iconic bucket-list park/wonder, "
             "7.5-8.9 = standout state park/monument/museum, 6-7.4 = good scenic/cultural stop, <6 = minor.\n"

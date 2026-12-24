@@ -6,6 +6,7 @@ from pathlib import Path
 
 import folium
 
+from vacation_planner.models.advice import PhaseAdvice
 from vacation_planner.models.intent import TripIntent
 from vacation_planner.models.path import FeasiblePath
 from vacation_planner.models.poi import EvaluatedPOI
@@ -104,6 +105,7 @@ def render_phase1_markdown(
     feasible_paths: list[FeasiblePath],
     evaluated_pois: list[EvaluatedPOI],
     output_path: Path,
+    advice: PhaseAdvice | None = None,
 ) -> Path:
     """Write a readable Markdown summary comparing candidate paths and weather windows."""
     pois_by_id = {p.poi_id: p for p in evaluated_pois}
@@ -166,6 +168,32 @@ def render_phase1_markdown(
                 lines.append(f"> - {sug}")
         lines.append("")
 
+    if advice is not None:
+        lines.extend([
+            "## End-of-Phase Summary & Advice",
+            "",
+            f"**Takeaway:** {advice.headline}",
+            "",
+        ])
+        if advice.key_tradeoffs:
+            lines.append("### Key Trade-offs")
+            for item in advice.key_tradeoffs:
+                lines.append(f"- {item}")
+            lines.append("")
+        if advice.intent_improvement_tips:
+            lines.append("### Intent Improvement Tips (for Round 2)")
+            for tip in advice.intent_improvement_tips:
+                lines.append(f"- {tip}")
+            lines.append("")
+        if advice.practical_travel_warnings:
+            lines.append("### Practical Travel Warnings")
+            for warn in advice.practical_travel_warnings:
+                lines.append(f"- {warn}")
+            lines.append("")
+        if advice.recommended_next_step:
+            lines.append(f"**Recommended Next Step:** `{advice.recommended_next_step}`")
+            lines.append("")
+
     if intent.unparsed_hints:
         lines.extend(["## Preserved Intent Hints", ""])
         for h in intent.unparsed_hints:
@@ -192,6 +220,7 @@ def export_phase1_artifacts(
     feasible_paths: list[FeasiblePath],
     evaluated_pois: list[EvaluatedPOI],
     exports_dir: Path,
+    advice: PhaseAdvice | None = None,
 ) -> tuple[Path, Path]:
     """Generate both exports/phase1_loops.html and exports/phase1_summary.md."""
     map_path = render_phase1_map(
@@ -205,5 +234,6 @@ def export_phase1_artifacts(
         feasible_paths=feasible_paths,
         evaluated_pois=evaluated_pois,
         output_path=exports_dir / "phase1_summary.md",
+        advice=advice,
     )
     return map_path, md_path

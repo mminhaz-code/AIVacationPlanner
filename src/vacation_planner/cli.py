@@ -7,9 +7,12 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from vacation_planner.agents.intent_agent import IntentParserAgent
+from vacation_planner.agents.intent_curator import IntentCuratorAgent
+from vacation_planner.agents.phase_advisor import PhaseAdvisorAgent
 from vacation_planner.agents.poi_eval_agent import POIEvaluatorAgent
 from vacation_planner.config import load_settings
 from vacation_planner.engines.corridors import CorridorGenerator
@@ -17,6 +20,7 @@ from vacation_planner.engines.feasibility import FeasibilitySolver
 from vacation_planner.engines.reward import RewardEngine
 from vacation_planner.exporters.phase1_report import export_phase1_artifacts
 from vacation_planner.llm.router import OpenRouterGateway
+from vacation_planner.models.advice import CuratedIntent, PhaseAdvice
 from vacation_planner.models.intent import PlaceTarget, TripIntent
 from vacation_planner.models.path import CorridorDiscoveryOutput
 from vacation_planner.models.poi import EvaluatedPOI
@@ -54,6 +58,66 @@ def init(
     target = ws.write_text(TripWorkspace.STAGE_RAW_INTENT, raw_text)
     console.print(f"[green]Initialized trip workspace:[/green] {ws.trip_dir}")
     console.print(f"Saved raw intent to: {target}")
+    console.print(f"Next: run [bold]vplan curate --trip-id {trip_id}[/bold] (Phase 0) or [bold]vplan run-phase1 --trip-id {trip_id}[/bold].")
+
+
+@app.command()
+def curate(
+    trip_id: str = typer.Option(..., "--trip-id", help="Trip workspace ID."),
+    addendum: Optional[str] = typer.Option(None, "--addendum", help="Inline revision or additional instruction to merge into the curated intent."),
+    addendum_file: Optional[Path] = typer.Option(None, "--addendum-file", exists=True, readable=True, help="Path to a text/markdown addendum file to merge."),
+) -> None:
+    """Phase 0: Iteratively curate & paraphrase raw intent (plus optional addendums) before Phase 1."""
+    settings = load_settings()
+    ws = TripWorkspace(settings.trips_dir, trip_id)
+    if not ws.exists(TripWorkspace.STAGE_RAW_INTENT):
+        console.print(f"[red]Trip '{trip_id}' not initialized.[/red] Run vplan init first.")
+        raise typer.Exit(code=1)
+
+    combined_addendum_parts: list[str] = []
+    if addendum and addendum.strip():
+        combined_addendum_parts.append(addendum.strip())
+    if addendum_file is not None:
+        combined_addendum_parts.append(addendum_file.read_text(encoding="utf-8").strip())
+    combined_addendum = "\n\n".join(combined_addendum_parts) if combined_addendum_parts else None
+
+    store = SQLiteStore(settings.cache_db_path)
+    try:
+        gateway = OpenRouterGateway(
+            settings=settings.llm,
+            store=store,
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+        )
+        geocoder = NominatimGeocoder(store=store)
+        nps_client = NPSClient(store=store, api_key=settings.nps_api_key)
+        previous = (
+            ws.load_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, CuratedIntent)
+            if ws.exists(TripWorkspace.STAGE_CURATED_INTENT_JSON)
+            else None
+        )
+        raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
+        console.print("[cyan]Phase 0:[/cyan] Curating and paraphrasing trip intent via OpenRouter ...")
+        curated = IntentCuratorAgent(gateway, geocoder, nps_client).curate(
+            trip_id=trip_id,
+            raw_intent_text=raw_text,
+            previous=previous,
+            addendum=combined_addendum,
+        )
+        ws.save_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, curated)
+        md_path = ws.write_text(TripWorkspace.STAGE_CURATED_INTENT_MD, curated.paraphrased_intent_markdown)
+        console.print(Panel(curated.paraphrased_intent_markdown, title=f"Curated Intent v{curated.curator_version} ({trip_id})", border_style="cyan"))
+        if curated.ambiguities_and_questions:
+            console.print("[yellow]Clarifying questions before Phase 1:[/yellow]")
+            for q in curated.ambiguities_and_questions:
+                console.print(f"  - {q}")
+        console.print(f"[green]Saved curated intent:[/green] {md_path}")
+        console.print(
+            f"Re-run [bold]vplan curate --trip-id {trip_id} --addendum \"...\"[/bold] to iterate, "
+            f"or [bold]vplan run-phase1 --trip-id {trip_id} --force-reparse[/bold] when satisfied."
+        )
+    finally:
+        store.close()
 
 
 @app.command("run-phase1")
@@ -62,8 +126,9 @@ def run_phase1(
     top_k: Optional[int] = typer.Option(None, "--top-k", help="Number of top feasible paths to carry to Phase 2."),
     skip_osm: bool = typer.Option(False, "--skip-osm", help="Skip live OSM Overpass queries (use NPS + curated POIs only)."),
     force_reparse: bool = typer.Option(False, "--force-reparse", help="Re-run Step 1 even if 01_intent.json exists."),
+    skip_curate: bool = typer.Option(False, "--skip-curate", help="Skip automatic Phase 0 curation if 00_curated_intent.json is absent."),
 ) -> None:
-    """Run Phase 1 end-to-end (Steps 1-5) and export Folium map + Markdown summary."""
+    """Run Phase 1 end-to-end (Steps 1-5 + End-of-Phase Advice) and export Folium map + Markdown summary."""
     settings = load_settings()
     ws = TripWorkspace(settings.trips_dir, trip_id)
     if not ws.exists(TripWorkspace.STAGE_RAW_INTENT):
@@ -87,14 +152,34 @@ def run_phase1(
         weather_client = OpenMeteoClient(store=store, years=settings.phase1.weather_years)
         routing = _build_routing(settings, store)
 
+        # Phase 0: Load existing curated intent or auto-curate unless --skip-curate
+        curated: CuratedIntent | None = None
+        if ws.exists(TripWorkspace.STAGE_CURATED_INTENT_JSON):
+            curated = ws.load_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, CuratedIntent)
+            console.print(f"[cyan]Phase 0:[/cyan] Using curated intent v{curated.curator_version}.")
+        elif not skip_curate and (force_reparse or not ws.exists(TripWorkspace.STAGE_INTENT)):
+            console.print("[cyan]Phase 0:[/cyan] Auto-curating raw intent before Phase 1 ...")
+            raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
+            curated = IntentCuratorAgent(gateway, geocoder, nps_client).curate(
+                trip_id=trip_id,
+                raw_intent_text=raw_text,
+            )
+            ws.save_model(TripWorkspace.STAGE_CURATED_INTENT_JSON, curated)
+            ws.write_text(TripWorkspace.STAGE_CURATED_INTENT_MD, curated.paraphrased_intent_markdown)
+
         # Step 1: Hybrid Intent Parsing
         if ws.exists(TripWorkspace.STAGE_INTENT) and not force_reparse:
             console.print("[cyan]Step 1:[/cyan] Loading existing 01_intent.json ...")
             trip_intent = ws.load_model(TripWorkspace.STAGE_INTENT, TripIntent)
         else:
-            console.print("[cyan]Step 1:[/cyan] Parsing raw intent via OpenRouter ...")
+            console.print("[cyan]Step 1:[/cyan] Parsing intent into structured TripIntent via OpenRouter ...")
             raw_text = ws.read_text(TripWorkspace.STAGE_RAW_INTENT)
-            trip_intent = IntentParserAgent(gateway, geocoder, nps_client).parse(trip_id, raw_text)
+            trip_intent = IntentParserAgent(gateway, geocoder, nps_client).parse(
+                trip_id,
+                raw_text,
+                curated=curated,
+                default_max_poi_to_hotel_drive_minutes=settings.phase1.max_poi_to_hotel_drive_minutes,
+            )
             ws.save_model(TripWorkspace.STAGE_INTENT, trip_intent)
 
         # Step 2: Route-First Corridor Generation + Multi-Category POI Discovery + Historical Weather
@@ -127,9 +212,9 @@ def run_phase1(
         ).evaluate_all(discovery.pois, trip_intent, existing_evaluated=existing_evals)
         ws.save_list(TripWorkspace.STAGE_EVALUATED_POIS, evaluated_pois)
 
-        # Step 4 & 5: Reward Scoring + Feasibility Day-Packing + Top-K Pruning
+        # Step 4 & 5: Reward Scoring + Feasibility Day-Packing + Top-K Pruning + End-of-Phase Advice
         k_keep = top_k if top_k is not None else settings.phase1.top_k_paths
-        _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep)
+        _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep, gateway=gateway, allow_llm_advice=True)
     finally:
         store.close()
 
@@ -208,7 +293,7 @@ def rescore(
     discovery = ws.load_model(TripWorkspace.STAGE_CORRIDORS, CorridorDiscoveryOutput)
     evaluated_pois = ws.load_list(TripWorkspace.STAGE_EVALUATED_POIS, EvaluatedPOI)
     k_keep = top_k if top_k is not None else settings.phase1.top_k_paths
-    _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep)
+    _run_steps_4_and_5(ws, trip_intent, discovery, evaluated_pois, k_keep, gateway=None, allow_llm_advice=False)
 
 
 def _run_steps_4_and_5(
@@ -217,6 +302,8 @@ def _run_steps_4_and_5(
     discovery: CorridorDiscoveryOutput,
     evaluated_pois: list[EvaluatedPOI],
     top_k: int,
+    gateway: OpenRouterGateway | None = None,
+    allow_llm_advice: bool = False,
 ) -> None:
     console.print("[cyan]Step 4:[/cyan] Computing path rewards across weather sub-windows ...")
     reward_engine = RewardEngine()
@@ -233,11 +320,21 @@ def _run_steps_4_and_5(
     )
     ws.save_list(TripWorkspace.STAGE_FEASIBLE_PATHS, feasible)
 
+    console.print("[cyan]Phase 1 Advisor:[/cyan] Generating summarized guidance for next-round refinement ...")
+    advice: PhaseAdvice = PhaseAdvisorAgent(gateway=gateway).advise_phase1(
+        intent=trip_intent,
+        feasible_paths=feasible,
+        evaluated_pois=evaluated_pois,
+        allow_llm=allow_llm_advice,
+    )
+    ws.save_model(TripWorkspace.STAGE_PHASE1_ADVICE, advice)
+
     map_path, md_path = export_phase1_artifacts(
         intent=trip_intent,
         feasible_paths=feasible,
         evaluated_pois=evaluated_pois,
         exports_dir=ws.exports_dir,
+        advice=advice,
     )
 
     table = Table(title=f"Phase 1 Proposals — {trip_intent.trip_id} (Round {trip_intent.iteration_round})")
@@ -263,11 +360,19 @@ def _run_steps_4_and_5(
         )
     console.print(table)
 
-    underfilled = [fp for fp in feasible if fp.selected_for_phase2 and fp.is_underfilled]
-    if underfilled:
-        console.print("[yellow]Notice: Some selected paths are shorter than your preferred duration:[/yellow]")
-        for sug in underfilled[0].refinement_suggestions:
-            console.print(f"  - {sug}")
+    advice_lines = [f"[bold]{advice.headline}[/bold]"]
+    if advice.key_tradeoffs:
+        advice_lines.append("\n[cyan]Key Trade-offs:[/cyan]")
+        advice_lines.extend(f"  • {t}" for t in advice.key_tradeoffs)
+    if advice.intent_improvement_tips:
+        advice_lines.append("\n[yellow]Intent Improvement Tips (Round 2):[/yellow]")
+        advice_lines.extend(f"  • {t}" for t in advice.intent_improvement_tips)
+    if advice.practical_travel_warnings:
+        advice_lines.append("\n[magenta]Travel Warnings:[/magenta]")
+        advice_lines.extend(f"  • {w}" for w in advice.practical_travel_warnings)
+    if advice.recommended_next_step:
+        advice_lines.append(f"\n[green]Recommended Next Step:[/green] {advice.recommended_next_step}")
+    console.print(Panel("\n".join(advice_lines), title="End-of-Phase 1 Advice", border_style="green"))
 
     console.print(f"[green]Map exported:[/green] {map_path}")
     console.print(f"[green]Summary exported:[/green] {md_path}")

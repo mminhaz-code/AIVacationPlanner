@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pydantic import BaseModel, Field
 
+from vacation_planner.models.advice import AnchorActivity, ConditionalRule
 from vacation_planner.models.common import GeoPoint, SubWindow
 
 
@@ -50,6 +51,12 @@ class DrivingLimits(BaseModel):
     max_stretch_days: int = Field(default=2, ge=0, le=10)
     earliest_departure: str = "08:00"
     latest_hotel_arrival: str = "22:00"
+    max_poi_to_hotel_drive_minutes: float = Field(
+        default=90.0,
+        gt=5.0,
+        le=240.0,
+        description="Max one-way drive time (minutes) from a basecamp hotel city to cover multiple nearby POIs.",
+    )
 
 
 class MealWindows(BaseModel):
@@ -105,6 +112,8 @@ class TripIntent(BaseModel):
     weather_sub_windows: list[SubWindow] = Field(default_factory=list)
     mandatory_anchors: list[PlaceTarget] = Field(default_factory=list)
     preferred_places: list[PlaceTarget] = Field(default_factory=list)
+    conditional_rules: list[ConditionalRule] = Field(default_factory=list)
+    anchor_activities: list[AnchorActivity] = Field(default_factory=list)
     avoid_places: list[str] = Field(default_factory=list)
     passes_held: PassesHeld = Field(default_factory=PassesHeld)
     interests: list[str] = Field(

@@ -1,24 +1,23 @@
 # Milestone 1 — Low-Level Design (LLD)
 
-**Scope:** Core Foundation + Phase 1 (`Intention → Candidate Loops → Historical Weather → Evaluated POIs → Scored & Feasible Paths + Interactive Map`)  
-**Covers Steps:** 1 through 5 of `docs/AIVacationPlanner.md` + HITL Loop 1 (CLI-driven)  
+**Scope:** Core Foundation + Phase 0 (Intent Curator) + Phase 1 (`Curated Intent → Candidate Loops → Historical Weather → Evaluated POIs → Scored & Feasible Paths + End-of-Phase Advice + Interactive Map`)  
+**Covers Steps:** Phase 0 + Steps 1 through 5 of `docs/AIVacationPlanner.md` + HITL Loop 1 & Multi-Round Refinement (CLI-driven)  
 **Parent Design:** [`docs/DESIGN.md`](./DESIGN.md) | [`docs/design-review.txt`](./design-review.txt)  
-**Date:** December 20, 2026
+**Date:** December 23, 2026
 
 ---
 
 ## 1. Milestone 1 Goals & Exit Criteria
 
-At the end of Milestone 1, running a single CLI command against your real August 2026 intent file (`Bothell, WA → Rocky Mountain NP + Arches NP`) will:
+At the end of Milestone 1, running the CLI workflow against your trip intent file (`vplan init` → `vplan curate` → `vplan run-phase1`) will:
 
-1. Parse free-form/bulleted intent into `01_intent.json`, preserving `raw_intent_text`, `unparsed_hints`, `passes_held`, and soft `preferred_places` vs. hard `mandatory_anchors`.
-2. Route and generate **up to 12 candidate round-trip paths** (allowing up to **75% POI overlap** between paths) and discover candidate POIs (National Parks, State Parks, Natural Wonders, Museums, Architecture) along each corridor → `02_corridors_and_pois.json`.
-3. Fetch **5-year historical weather normals** (Open-Meteo, zero-login) for **Early / Mid / Late August** per POI cluster and score weather suitability.
-4. Evaluate POIs in **batched LLM calls** through the **3-tier budget-guarded OpenRouter gateway** → `03_evaluated_pois.json`.
-5. Compute deterministic path rewards across weather sub-windows → `04_scored_paths.json`.
-6. Support **HITL Loop 1** (editing `03_evaluated_pois.json` / `04_scored_paths.json` overrides or weights and re-running Steps 4–5 offline in < 2 seconds with zero LLM calls).
-7. Run the deterministic day-packer (`<= 12h` standard, `<= 14h` max 2 stretch days, `<= 10 PM` hotel arrival, `< 9h` preferred / `<= 12h` max driving), eliminate bottom paths to carry forward the **top ~3 feasible paths** (configurable `top_k_paths`, default `3`), and record timestamped trajectories → `05_feasible_paths.json`.
-8. Render an interactive **Folium HTML map** (`exports/phase1_loops.html`) and a readable **Markdown summary** (`exports/phase1_summary.md`) comparing the candidate loops and Early vs. Mid vs. Late August weather.
+1. **Phase 0 (`vplan curate`)**: Iteratively paraphrase raw intent + any human `--addendum` inputs into `00_curated_intent.md` and `00_curated_intent.json`, extracting `conditional_rules`, `anchor_activities`, `avoid_places`, `city_basecamp_hints`, and clarifying questions.
+2. **Step 1 (`IntentParserAgent`)**: Parse the curated intent into `01_intent.json`, merging `conditional_rules`, `anchor_activities`, `avoid_places`, `passes_held`, and configurable `max_poi_to_hotel_drive_minutes` (default `90.0` min from `config/models.yaml`).
+3. **Step 2 (`CorridorGenerator`)**: Route real highway alternatives across all 50 US states + DC + 13 Canadian provinces (`tools/regions.py`), generate **up to 12 candidate loops** (`<= 75%` POI overlap), apply substring `avoid_places` exclusion and conditional rule attraction injection, discover multi-category POIs (NPS, OSM Overpass + Wikipedia Geosearch), and fetch **5-year Open-Meteo historical weather normals** → `02_corridors_and_pois.json`.
+4. **Step 3 (`POIEvaluatorAgent`)**: Evaluate POIs in batched OpenRouter LLM calls (injecting `anchor_activities` and a 1–10 wow rubric) → `03_evaluated_pois.json`.
+5. **Step 4 & 5 (`RewardEngine` + `FeasibilitySolver`)**: Score rewards across weather windows (`04_scored_paths.json`), order POIs by cumulative road-mile marker, cluster POIs into multi-night basecamp hubs within configurable `max_poi_to_hotel_drive_minutes` (default 90 min), pack days (`<= 12h` std, `<= 14h` max 2 stretch days, `<= 10 PM` arrival), detect under-filled trips, and select the **top `K` (default 3) feasible paths** → `05_feasible_paths.json`.
+6. **End-of-Phase Advice (`PhaseAdvisorAgent`)**: Summarize trade-offs, practical warnings, and Round-2 intent improvement tips into `05_phase1_advice.json`, terminal Rich panel, and `exports/phase1_summary.md` (with deterministic offline fallback on `vplan rescore`).
+7. **HITL & Refinement**: Support instant offline `vplan rescore`, multi-round `vplan refine` (`--radius-miles`, `--shorten-days`, `--add-preferred`), and interactive Folium map (`exports/phase1_loops.html`).
 
 ---
 
@@ -41,44 +40,52 @@ C:\w\AIVacationPlanner\
 │       ├── models/
 │       │   ├── __init__.py
 │       │   ├── common.py                # GeoPoint, OpeningHours, UserOverride, SubWindow
-│       │   ├── intent.py                # TripIntent, PassesHeld, PreferredPlace, DrivingLimits
+│       │   ├── advice.py                # ConditionalRule, AnchorActivity, CuratedIntent, PhaseAdvice
+│       │   ├── intent.py                # TripIntent, PassesHeld, PlaceTarget, DrivingLimits (90m basecamp)
 │       │   ├── weather.py               # WeatherWindowStats, POIWeatherProfile
 │       │   ├── poi.py                   # RawPOI, EvaluatedPOI
 │       │   └── path.py                  # CorridorLoop, ScoredPath, DayPlan, TrajectoryPoint, FeasiblePath
 │       ├── llm/
 │       │   ├── __init__.py
-│       │   ├── router.py                # 3-tier OpenRouterClient (BudgetGuard + Fallback + RateLimiter)
+│       │   ├── router.py                # 3-tier OpenRouterGateway (BudgetGuard + Fallback + Cooldowns)
 │       │   ├── json_repair.py           # Fence stripping + 1-turn Pydantic error repair
 │       │   └── prompts/
-│       │       ├── intent_parser.md
-│       │       └── poi_evaluator.md
+│       │       ├── intent_curator.md    # Phase 0 iterative intent curation prompt
+│       │       ├── intent_parser.md     # Step 1 structured intent extraction prompt
+│       │       ├── poi_evaluator.md     # Step 3 batched POI evaluation prompt
+│       │       └── phase_advisor.md     # End-of-phase advice synthesis prompt
 │       ├── tools/
 │       │   ├── __init__.py
+│       │   ├── regions.py               # Generic 50 US states + DC + 13 Canadian provinces bounding boxes
 │       │   ├── geocoding.py             # Nominatim geocoder (cached, 1 req/sec polite throttle)
 │       │   ├── routing.py               # RoutingProvider protocol + OSRMProvider + GeoapifyProvider
 │       │   ├── weather.py               # OpenMeteoClient (5-year daily archive + sub-window aggregator)
 │       │   ├── nps.py                   # National Park Service API client (optional key, graceful fallback)
-│       │   └── osm.py                   # Overpass API + Wikipedia summary enrichment
+│       │   └── osm.py                   # Overpass API + Wikipedia Geosearch enrichment
 │       ├── agents/
 │       │   ├── __init__.py
+│       │   ├── intent_curator.py        # Phase 0: Iterative IntentCuratorAgent
 │       │   ├── intent_agent.py          # Step 1: Hybrid IntentParserAgent
-│       │   └── poi_eval_agent.py        # Step 3: Batched POIEvaluatorAgent (10-15 POIs/call)
+│       │   ├── poi_eval_agent.py        # Step 3: Batched POIEvaluatorAgent (10-15 POIs/call)
+│       │   └── phase_advisor.py         # End-of-phase: PhaseAdvisorAgent (LLM + offline fallback)
 │       ├── engines/
 │       │   ├── __init__.py
-│       │   ├── corridors.py             # Step 2: Diverse round-trip loop generator + corridor POI filter
+│       │   ├── corridors.py             # Step 2: Route-first corridors + conditional rules + avoid filter
 │       │   ├── reward.py                # Step 4: Deterministic RewardEngine + HITL override merger
-│       │   └── feasibility.py           # Step 5: Deterministic Day-Packer + Trajectory Interpolator
+│       │   └── feasibility.py           # Step 5: Route-mile day-packer + configurable 90m basecamps
 │       ├── exporters/
 │       │   ├── __init__.py
-│       │   └── phase1_report.py         # Folium HTML map + Markdown comparison report
-│       └── cli.py                       # Typer CLI commands (init, run-phase1, rescore, status, spend)
+│       │   └── phase1_report.py         # Folium HTML map + Markdown report with End-of-Phase Advice
+│       └── cli.py                       # Typer CLI (init, curate, run-phase1, refine, rescore, spend)
 └── tests/
     ├── test_llm_router.py               # 3-tier fallback, budget cap enforcement, dynamic free discovery
     ├── test_weather.py                  # Open-Meteo aggregation & category suitability scoring
     ├── test_reward.py                   # Reward math, passes_held, preferred_places, user_override
-    ├── test_feasibility.py              # 12h/14h stretch days, 10 PM cutoff, trajectory interpolation
+    ├── test_feasibility.py              # 12h/14h stretch days, 10 PM cutoff, basecamps, underfill
+    ├── test_corridors_and_regions.py    # Generic US/Canada regions, OSM/Wiki classification, wow rubric
+    ├── test_phase0_and_advice.py        # Phase 0 curator, conditional rules, 90m basecamp, PhaseAdvisorAgent
     └── fixtures/
-        └── sample_intent_aug2026.md     # Your exact Bothell -> RMNP + Arches intent
+        └── sample_intent_aug2026.md     # Sample August 2026 road-trip intent
 ```
 
 ---
